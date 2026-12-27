@@ -1,0 +1,13 @@
+<Bindings>
+  <Binding name="MOEMONEYCRAFTS_ENCHANTPOST" header="MOEMONEYCRAFTS" category="ADDONS">
+    MoeMoneyCrafts_EnchantPost()
+  </Binding>
+  <Binding name="MOEMONEYCRAFTS_BATCH" category="ADDONS">
+    MoeMoneyCrafts_Batch()
+  </Binding>
+  <Binding name="MOEMONEYCRAFTS_BUYNEXT" category="ADDONS">
+    MoeMoneyCrafts_BuyNext()
+  </Binding>
+  <Binding name="CLICK MoeMoneyCraftsPracticeButton:LeftButton" category="ADDONS"/>
+  <Binding name="CLICK MoeMoneyCraftsDisenchantKey:LeftButton" category="ADDONS"/>
+</Bindings>

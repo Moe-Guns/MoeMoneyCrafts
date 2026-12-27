@@ -1,0 +1,39 @@
+## Interface: 16001
+## Title: Moe Money Crafts
+## Notes: What to craft for skill-ups or profit, from your Auctionator scans and Journalator sales. Buys the mats.
+## Author: Moe
+## Version: 0.3.0
+## IconTexture: Interface\Icons\INV_Misc_Coin_02
+## OptionalDeps: Auctionator, Journalator, Journalator_Statistics, Syndicator, NaowhForever, NaowhForever_Professions
+## SavedVariables: MoeMoneyCraftsDB
+
+Libs\LibStub\LibStub.lua
+Libs\CallbackHandler-1.0\CallbackHandler-1.0.xml
+Libs\LibDataBroker-1.1\LibDataBroker-1.1.lua
+Libs\LibDBIcon-1.0\lib.xml
+
+Data\Recipes.lua
+Data\Thresholds.lua
+Data\Trainer.lua
+Data\Specs.lua
+Data\Ranks.lua
+Data\Cooldowns.lua
+Data\Stations.lua
+Data\Favor.lua
+
+Core.lua
+Prices.lua
+Sales.lua
+Inventory.lua
+Vendor.lua
+Professions.lua
+Engine.lua
+AH.lua
+UI.lua
+Tracker.lua
+History.lua
+Enchanting.lua
+Toasts.lua
+Cooldowns.lua
+Tooltip.lua
+Minimap.lua

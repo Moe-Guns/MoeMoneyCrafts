@@ -1,0 +1,86 @@
+-- Ranks.lua: each profession's ranks (Apprentice → Artisan) and who teaches them, with map coordinates.
+-- WoW Forever data, taken 2026-12-12 from NaowhForever_ProfessionsData's rank list so MMC works without Naowh.
+-- who = { { name, side ("A"/"H"/"AH"/"-"), mapID, x, y, [price] }, … }
+local _, ns = ...
+ns.RankData = {
+  [129] = {
+    { cap = 150, skill = 50, name = "Journeyman First Aid", cost = 500,
+      who = {  } },
+    { cap = 225, skill = 125, book = 16084,
+      who = { { "Deneb Walker", "A", 1417, 27, 58.8, 10000 }, { "Balai Lok'Wein", "H", 1445, 36.4, 30.4, 10000 } } },
+    { cap = 300, skill = 225, level = 35, quest = true,
+      who = { { "Doctor Gustaf VanHowzen", "A", 1445, 67.6, 48.8 }, { "Doctor Gregory Victor", "H", 1417, 73.4, 36.4 } } },
+  },
+  [164] = {
+    { cap = 150, skill = 50, name = "Journeyman Blacksmithing", cost = 500,
+      who = { { "Snarl", "H", 1454, 79.2, 22.4 }, { "Brikk Keencraft", "AH", 1434, 29, 75.4 }, { "Karn Stonehoof", "H", 1456, 38.8, 54 }, { "Clarise Gnarltree", "A", 1431, 73.8, 48.6 }, { "Saru Steelfury", "H", 1454, 82.2, 23 }, { "Traugh", "H", 1413, 51.2, 28.8 }, { "Bengus Deepforge", "A", 1455, 51.4, 42.2 }, { "James Van Brunt", "H", 1458, 61.2, 29.2 }, { "Therum Deepforge", "A", 1453, 63.4, 36.5 }, { "Rotgath Stonebeard", "A", 1455, 51.2, 42.4 }, { "Alard Schmied", "A", 1416, 19.8, 63.4 }, { "Daeann Steelwind", "AH", 2521, 65.4, 80.2 }, { "Angus Hammerhand", "H", 1420, 21.2, 45.8 } } },
+    { cap = 225, skill = 125, name = "Expert Blacksmithing", cost = 5000,
+      who = { { "Brikk Keencraft", "AH", 1434, 29, 75.4 }, { "Saru Steelfury", "H", 1454, 82.2, 23 }, { "Bengus Deepforge", "A", 1455, 51.4, 42.2 }, { "Alard Schmied", "A", 1416, 19.8, 63.4 } } },
+    { cap = 300, skill = 200, name = "Artisan Blacksmithing", cost = 50000,
+      who = { { "Brikk Keencraft", "AH", 1434, 29, 75.4 } } },
+  },
+  [165] = {
+    { cap = 150, skill = 50, name = "Journeyman Leatherworking", cost = 500,
+      who = { { "Brawn", "H", 1434, 31.6, 28.8 }, { "Una", "H", 1456, 41.4, 42.6 }, { "Karolek", "H", 1454, 62.8, 44.4 }, { "Krulmoo Fullmoon", "H", 1413, 44.8, 59.4 }, { "Aayndia Floralwind", "A", 1440, 35.8, 52 }, { "Telonis", "A", 1457, 64.4, 21.4 }, { "Arthur Moore", "H", 1458, 70.2, 57.4 }, { "Fimble Finespindle", "A", 1455, 39.4, 33 }, { "Simon Tanner", "A", 1453, 71.8, 62.8 }, { "Narv Hidecrafter", "H", 1443, 55.2, 56.2 }, { "Faldron", "A", 1457, 64.4, 21.4 }, { "Tarn", "H", 1456, 42.4, 43 }, { "Hahrana Ironhide", "H", 1444, 74.4, 43 }, { "Emerii Tallgust", "AH", 2521, 63.8, 80.4 } } },
+    { cap = 225, skill = 125, name = "Expert Leatherworking", cost = 5000,
+      who = { { "Una", "H", 1456, 41.4, 42.6 }, { "Telonis", "A", 1457, 64.4, 21.4 }, { "Hahrana Ironhide", "H", 1444, 74.4, 43 } } },
+    { cap = 300, skill = 200, name = "Artisan Leatherworking", cost = 50000,
+      who = { { "Drakk Stonehand", "A", 1425, 13.4, 43.5 }, { "Hahrana Ironhide", "H", 1444, 74.4, 43 } } },
+  },
+  [171] = {
+    { cap = 150, skill = 50, name = "Journeyman Alchemy", cost = 500,
+      who = { { "Rogvar", "H", 1435, 48.2, 55.4 }, { "Serge Hinott", "H", 1424, 61.4, 19.2 }, { "Jaxin Chong", "AH", 1434, 28, 78 }, { "Bena Winterhoof", "H", 1456, 46.8, 33.4 }, { "Yelmak", "H", 1454, 56.4, 33.2 }, { "Kylanna", "A", 1440, 50.8, 67 }, { "Ainethil", "A", 1457, 55, 23.4 }, { "Doctor Marsh", "H", 1458, 51.2, 75 }, { "Doctor Herbert Halsey", "H", 1458, 47.4, 72 }, { "Tally Berryfizz", "A", 1455, 66.4, 55.2 }, { "Lilyssia Nightbreeze", "A", 1453, 55.7, 86 }, { "Kylanna Windwhisper", "A", 1444, 32.4, 43.8 }, { "Sylvanna Forestmoon", "A", 1457, 55.6, 23.4 }, { "Linzy Blackbolt", "A", 1416, 18.4, 62.4 }, { "Master Mycologist Shurome", "-", 1448, 51.4, 82 }, { "Patricia Egan", "A", 1416, 18.4, 62.4 } } },
+    { cap = 225, skill = 125, name = "Expert Alchemy", cost = 5000,
+      who = { { "Rogvar", "H", 1435, 48.2, 55.4 }, { "Ainethil", "A", 1457, 55, 23.4 }, { "Doctor Herbert Halsey", "H", 1458, 47.4, 72 }, { "Kylanna Windwhisper", "A", 1444, 32.4, 43.8 }, { "Sylvanna Forestmoon", "A", 1457, 55.6, 23.4 }, { "Linzy Blackbolt", "A", 1416, 18.4, 62.4 }, { "Patricia Egan", "A", 1416, 18.4, 62.4 } } },
+    { cap = 300, skill = 200, name = "Artisan Alchemy", cost = 45000,
+      who = { { "Rogvar", "H", 1435, 48.2, 55.4 }, { "Kylanna Windwhisper", "A", 1444, 32.4, 43.8 } } },
+  },
+  [185] = {
+    { cap = 150, skill = 50, name = "Journeyman Cooking", cost = 500,
+      who = {  } },
+    { cap = 225, skill = 125, name = "Expert Cooking", book = 16072,
+      who = { { "Shandrina", "A", 1440, 49.4, 67, 10000 }, { "Wulan", "H", 1443, 26.2, 69.8, 10000 } } },
+    { cap = 300, skill = 225, name = "Artisan Cooking", level = 35, quest = true, questName = "Clamlette Surprise",
+      who = { { "Dirge Quikcleave", "AH", 1446, 52.6, 28 } } },
+  },
+  [186] = {
+    { cap = 150, skill = 50, name = "Journeyman Mining", cost = 500,
+      who = { { "Brock Stoneseeker", "A", 1432, 37, 47.8 }, { "Dank Drizzlecut", "A", 1426, 69.2, 55.4 }, { "Brek Stonehoof", "H", 1456, 34.4, 57.4 }, { "Matt Johnson", "A", 1431, 74, 49.4 }, { "Krunn", "H", 1411, 51.8, 40.8 }, { "Makaru", "H", 1454, 73, 26.4 }, { "Johan Focht", "H", 1421, 43.4, 40.4 }, { "Geofram Bouldertoe", "A", 1455, 50.2, 26 }, { "Brom Killian", "H", 1458, 55.4, 36.2 }, { "Yarr Hammerstone", "A", 1426, 50, 50.4 }, { "Gelman Stonehand", "A", 1453, 59.2, 37.8 }, { "Kurdram Stonehammer", "A", 1439, 38.2, 41 }, { "Pikkle", "AH", 1446, 51, 28 }, { "Halavuul Cragwind", "AH", 2521, 65.4, 80.4 }, { "Grungle", "-", 2548, 77.6, 51.8 }, { "Messana Crestwind", "AH", 2521, 44.6, 44.6 } } },
+    { cap = 225, skill = 125, name = "Expert Mining", cost = 5000,
+      who = { { "Brock Stoneseeker", "A", 1432, 37, 47.8 }, { "Dank Drizzlecut", "A", 1426, 69.2, 55.4 }, { "Brek Stonehoof", "H", 1456, 34.4, 57.4 }, { "Matt Johnson", "A", 1431, 74, 49.4 }, { "Krunn", "H", 1411, 51.8, 40.8 }, { "Makaru", "H", 1454, 73, 26.4 }, { "Johan Focht", "H", 1421, 43.4, 40.4 }, { "Geofram Bouldertoe", "A", 1455, 50.2, 26 }, { "Brom Killian", "H", 1458, 55.4, 36.2 }, { "Yarr Hammerstone", "A", 1426, 50, 50.4 }, { "Gelman Stonehand", "A", 1453, 59.2, 37.8 }, { "Kurdram Stonehammer", "A", 1439, 38.2, 41 }, { "Pikkle", "AH", 1446, 51, 28 }, { "Halavuul Cragwind", "AH", 2521, 65.4, 80.4 }, { "Grungle", "-", 2548, 77.6, 51.8 }, { "Messana Crestwind", "AH", 2521, 44.6, 44.6 } } },
+    { cap = 300, skill = 200, name = "Artisan Mining", cost = 50000,
+      who = { { "Brock Stoneseeker", "A", 1432, 37, 47.8 }, { "Dank Drizzlecut", "A", 1426, 69.2, 55.4 }, { "Brek Stonehoof", "H", 1456, 34.4, 57.4 }, { "Matt Johnson", "A", 1431, 74, 49.4 }, { "Krunn", "H", 1411, 51.8, 40.8 }, { "Makaru", "H", 1454, 73, 26.4 }, { "Johan Focht", "H", 1421, 43.4, 40.4 }, { "Geofram Bouldertoe", "A", 1455, 50.2, 26 }, { "Brom Killian", "H", 1458, 55.4, 36.2 }, { "Yarr Hammerstone", "A", 1426, 50, 50.4 }, { "Gelman Stonehand", "A", 1453, 59.2, 37.8 }, { "Kurdram Stonehammer", "A", 1439, 38.2, 41 }, { "Pikkle", "AH", 1446, 51, 28 }, { "Halavuul Cragwind", "AH", 2521, 65.4, 80.4 }, { "Grungle", "-", 2548, 77.6, 51.8 }, { "Messana Crestwind", "AH", 2521, 44.6, 44.6 } } },
+  },
+  [197] = {
+    { cap = 150, skill = 50, name = "Journeyman Tailoring", cost = 500,
+      who = { { "Lawrence Schneider", "A", 1453, 53.3, 81.7 }, { "Georgio Bolero", "A", 1453, 53.2, 81.4 }, { "Daryl Stack", "H", 1424, 63.4, 20.8 }, { "Grarnik Goodstitch", "AH", 1434, 28.6, 76.8 }, { "Tepa", "H", 1456, 43.8, 44.4 }, { "Magar", "H", 1454, 63.2, 50.6 }, { "Mahani", "H", 1413, 44.8, 59.4 }, { "Me'lynn", "A", 1457, 62.4, 22.4 }, { "Josef Gregorian", "H", 1458, 70.4, 30.4 }, { "Jormund Stonebrow", "A", 1455, 43.2, 28.4 }, { "Sellandus", "A", 1453, 52.2, 83.6 }, { "Rhiannon Davis", "H", 1458, 70.2, 30.2 }, { "Timothy Worthington", "A", 1445, 66.2, 51.6 }, { "Charles Worth", "A", 1416, 17.6, 60.2 }, { "Taleen Shimmerthread", "AH", 2521, 44.8, 44.2 }, { "Othesia Evengale", "AH", 2521, 64.4, 81 } } },
+    { cap = 225, skill = 125, name = "Expert Tailoring", cost = 5000,
+      who = { { "Lawrence Schneider", "A", 1453, 53.3, 81.7 }, { "Georgio Bolero", "A", 1453, 53.2, 81.4 }, { "Josef Gregorian", "H", 1458, 70.4, 30.4 }, { "Timothy Worthington", "A", 1445, 66.2, 51.6 }, { "Charles Worth", "A", 1416, 17.6, 60.2 } } },
+    { cap = 300, skill = 200, name = "Artisan Tailoring", cost = 50000,
+      who = { { "Daryl Stack", "H", 1424, 63.4, 20.8 }, { "Timothy Worthington", "A", 1445, 66.2, 51.6 } } },
+  },
+  [202] = {
+    { cap = 150, skill = 50, name = "Journeyman Engineering", cost = 500,
+      who = { { "Finbus Geargrind", "A", 1431, 77.4, 48.4 }, { "Nogg", "H", 1454, 75.4, 24.8 }, { "Springspindle Fizzlegear", "A", 1455, 68.2, 43.4 }, { "Lilliam Sparkspindle", "A", 1453, 62.2, 30.6 }, { "Buzzek Bracketswing", "AH", 1446, 52.2, 27.4 }, { "Roxxik", "H", 1454, 75.4, 24.8 }, { "Trixie Quikswitch", "A", 1455, 67.4, 43.2 }, { "Franklin Lloyd", "H", 1458, 75.4, 73 } } },
+    { cap = 225, skill = 125, name = "Expert Engineering", cost = 5000,
+      who = { { "Springspindle Fizzlegear", "A", 1455, 68.2, 43.4 }, { "Buzzek Bracketswing", "AH", 1446, 52.2, 27.4 }, { "Roxxik", "H", 1454, 75.4, 24.8 } } },
+    { cap = 300, skill = 200, name = "Artisan Engineering", cost = 50000,
+      who = { { "Buzzek Bracketswing", "AH", 1446, 52.2, 27.4 } } },
+  },
+  [333] = {
+    { cap = 150, skill = 50, name = "Journeyman Enchanting", cost = 500,
+      who = { { "Lucan Cordell", "A", 1453, 53, 74.4 }, { "Teg Dawnstrider", "H", 1456, 44.8, 37.4 }, { "Godan", "H", 1454, 53.8, 38.4 }, { "Taladan", "A", 1457, 58.4, 13.2 }, { "Lavinia Crowe", "H", 1458, 62.2, 61.6 }, { "Gimble Thistlefuzz", "A", 1455, 59, 45.2 }, { "Xylinnia Starshine", "A", 1444, 31.4, 44.2 }, { "Kitta Firewind", "A", 1429, 64.8, 70.4 }, { "Hgarth", "H", 1442, 49.2, 57.2 }, { "Vanessa Sellers", "A", 1416, 16.6, 62.6 } } },
+    { cap = 225, skill = 125, name = "Expert Enchanting", cost = 5000,
+      who = { { "Kitta Firewind", "A", 1429, 64.8, 70.4 }, { "Hgarth", "H", 1442, 49.2, 57.2 }, { "Vanessa Sellers", "A", 1416, 16.6, 62.6 } } },
+    { cap = 300, skill = 200, name = "Artisan Enchanting", cost = 50000,
+      who = { { "Annora", "AH", 1418, 44, 12 } } },
+  },
+  [356] = {
+    { cap = 150, skill = 50, name = "Journeyman Fishing", cost = 500,
+      who = {  } },
+    { cap = 225, skill = 125, name = "Expert Fishing", book = 16083,
+      who = { { "Old Man Heming", "AH", 1434, 27.4, 77, 10000 } } },
+    { cap = 300, skill = 225, name = "Artisan Fishing", level = 35, quest = true, questName = "Nat Pagle, Angler Extreme",
+      who = { { "Nat Pagle", "AH", 1445, 58.4, 60 } } },
+  },
+}
