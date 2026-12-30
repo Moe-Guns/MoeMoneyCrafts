@@ -116,13 +116,18 @@ end
 function S.Recent(itemID)
   local name = ns.GetItemInfo(itemID)
   local e = name and ns.db and ns.db.saleLog and ns.db.saleLog[ns.RealmKey()] and ns.db.saleLog[ns.RealmKey()][name]
-  if not e then return nil end
+  local sold, soldAt = S.WeekSold(name)
+  if not e and (sold or 0) == 0 then return nil end
+  e = e or {}
   local r, week = { soldWeek = 0 }, time() - 7 * 86400
   for _, t in ipairs(e.sold or {}) do
     r.lastSold = math.max(r.lastSold or 0, t)
     if t >= week then r.soldWeek = r.soldWeek + 1 end
   end
   for _, t in ipairs(e.expired or {}) do r.lastExpired = math.max(r.lastExpired or 0, t) end
+  -- Journalator's count when it's there: every item of a stack, and sales made while you were away (ours is one per
+  -- auction, only while you're logged in). The Stock window and the tooltips both say this number.
+  if sold then r.soldWeek = sold; r.lastSold = r.lastSold or soldAt end
   return r
 end
 
@@ -135,6 +140,7 @@ end)
 local function Pattern(fmt) return fmt and ("^" .. fmt:gsub("%%s", "(.-)"):gsub("%.$", "%%.?") .. "$") end
 local SOLD, EXPIRED = Pattern(ERR_AUCTION_SOLD_S), Pattern(ERR_AUCTION_EXPIRED_S)
 ns.RegisterEvent("CHAT_MSG_SYSTEM", function(_, msg)
+  msg = ns.Readable(msg)
   if not msg then return end
   local name = SOLD and msg:match(SOLD)
   if name then S.Log("sold", name) return end
@@ -167,6 +173,7 @@ ns.RegisterEvent("PLAYER_MONEY", function()
   ns.db.deposits[p.itemID] = { v = each, t = time() }
   local vendor = ns.Prices.VendorSell(p.itemID)
   if vendor and vendor > 0 then ns.db.depositRate = each / vendor end
+  if ns.Engine then ns.Engine.Invalidate() end -- a deposit is part of the profit: every window counts the new one
   for _, q in ipairs(posts) do q.money = GetMoney() end -- the next post's deposit starts from here
 end)
 ns.On("Init", function()
@@ -221,7 +228,17 @@ local DE_RARE = { -- one shard
 local DE_EPIC = { -- ilvl from/to, id, min, max
   { 40, 45, 11177, 2, 4 }, { 46, 50, 11178, 2, 4 }, { 51, 55, 14343, 2, 4 }, { 56, 60, 20725, 1, 1 }, { 61, 80, 20725, 1, 2 },
 }
--- Enchanting skill needed, by item level
+-- is this mat something disenchanting gives (dust, essence, shard, crystal)?
+local deMats
+function S.FromDisenchant(itemID)
+  if not deMats then
+    deMats = {}
+    for _, r in ipairs(DE_UNCOMMON) do deMats[r[3]] = true; deMats[r[6]] = true; if r[9] then deMats[r[9]] = true end end
+    for _, r in ipairs(DE_RARE) do deMats[r[3]] = true end
+    for _, r in ipairs(DE_EPIC) do deMats[r[3]] = true end
+  end
+  return deMats[itemID] == true
+end
 local ENCHANTING = 333
 
 -- best Enchanting skill among your characters on this realm (nil = nobody has it)
@@ -355,9 +372,12 @@ function S.Advice(row)
   local each = row.cost and (row.cost + (row.stationEach or 0)) / (row.yield or 1) -- (its share of a rack too, like the profit)
   a.profitAt = a.ahNet and each and (a.ahNet - each) or nil
   local best, bestV = nil, -1
-  if a.ahNet then best, bestV = "ah", a.ahNet end
+  -- ranked at the price the profit goes by (the lower of now and usual), so this and the profit never disagree
+  -- about where to sell it: today's high price alone doesn't beat a merchant
+  if a.ahNet then best, bestV = "ah", p.sell and math.min(a.ahNet, p.sell * ns.AH_CUT - a.depositLoss) or a.ahNet end
   if a.vendor > bestV then best, bestV = "vendor", a.vendor end
   if a.de and a.de.can and a.de.value > bestV then best, bestV = "de", a.de.value end
+  if best == "ah" then bestV = a.ahNet end
   a.best, a.bestValue = best, bestV
   -- judged at the lowest listing itself, like the profit: on a 3c item the 1c undercut alone looked like a loss
   a.stopMaking = each ~= nil and best ~= nil and math.max(bestV, a.lowNet or 0) < each
@@ -371,7 +391,9 @@ function S.Advice(row)
     local hist = S.Posts(itemID)
     local last = hist and hist[#hist].price
     a.text = ((last and a.suggested < last) and "Try " or "Post at ") .. Money(a.suggested)
-    if a.profitAt then a.text = a.text .. " (" .. (a.profitAt >= 0 and "+" or "-") .. Money(math.abs(a.profitAt)) .. " each)" end
+    -- LOSS on top (it goes by the usual price) with a gain here: say the gain is today's price only
+    local today = a.profitAt and a.profitAt > 0 and row.profit and row.profit < 0
+    if a.profitAt then a.text = a.text .. " (" .. (a.profitAt >= 0 and "+" or "-") .. Money(math.abs(a.profitAt)) .. " each" .. (today and " at today's price" or "") .. ")" end
   elseif best == "vendor" then
     a.text = "Vendor it (" .. Money(a.vendor) .. ")"
   elseif best == "de" then
@@ -382,6 +404,238 @@ function S.Advice(row)
   return a
 end
 
+-- ---------------------------------------------------------------- where the ones you made went
+-- "95% sold on AH": of the ones that are gone, how many sold there; the rest you vendored or disenchanted.
+-- An auction that expired and was posted again doesn't count against it, nor do the ones you still have (Moe,
+-- 2026-12-28: "36% sold" of the posts read like the other 64% went to a vendor).
+-- Is one of Journalator's records from this realm? (it saved the realm under more than one name over time, or
+-- blank: a record counts if it's this realm by name, has no realm, or is one of your characters here)
+local function HereCheck()
+  local realm, mine = GetRealmName(), {}
+  for _, ch in pairs(ns.db.characters or {}) do
+    if ch.name and (not ch.realm or ch.realm == realm) then mine[ch.name] = true end
+  end
+  return function(e)
+    if not e.time then return false end
+    local src = e.source
+    if not src or not src.realm or src.realm == "" or src.realm == realm then return true end
+    return src.character ~= nil and mine[src.character] == true
+  end
+end
+
+-- how many of an item sold on the AH in the last 7 days, all your characters here, and when its gold was last collected.
+-- nil when Journalator can't say. It records a sale when you take the gold out of the mail. Third: how many came back
+-- (expired or cancelled) in the same days, recorded when you take them out of the mail.
+local weekSales
+-- Journalator packs its records in blocks of a few days. The first read unpacks every block it needs, and 60 days at
+-- once froze the game when the window opened (Moe, 2026-12-29). So they're unpacked one at a time after login, the
+-- newest first; Journalator keeps them open after that. Until then the numbers from them aren't shown.
+local unpacked, wantFrom, loading, hurry = {}, nil, false, false
+local function Blocks(from)
+  local list, before = {}, nil
+  for _, t in ipairs(JOURNALATOR_ARCHIVE_TIMES or {}) do
+    if t > from then list[#list + 1] = t else before = t end
+  end
+  if before then table.insert(list, 1, before) end
+  return list
+end
+local function HasRecords() return Journalator and Journalator.Archiving and Journalator.Archiving.GetRange and JOURNALATOR_ARCHIVE_TIMES and true or false end
+local function NextBlock(from)
+  local list = Blocks(from)
+  for i = #list - 1, 1, -1 do if not unpacked[list[i]] then return list[i] end end -- (the last one is in use: always open)
+end
+local function LoadStep()
+  if InCombatLockdown() then C_Timer.After(3, LoadStep) return end
+  local t = HasRecords() and NextBlock(wantFrom)
+  if t then
+    pcall(Journalator.Archiving.GetRange, t, "TrainingCosts") -- (a short list: only the unpacking matters)
+    unpacked[t] = true
+    C_Timer.After(hurry and 0.1 or 0.5, LoadStep)
+    return
+  end
+  loading, hurry = false, false
+  S.ClearTally()
+  if ns.StockWindow then ns.StockWindow.Forget() end
+  ns.Fire("DataChanged", "tally")
+end
+-- are the records from then on unpacked? If not, that starts now
+function S.HistoryReady(from)
+  if not HasRecords() or not NextBlock(from) then return true end
+  wantFrom = math.min(wantFrom or from, from)
+  if not loading then loading = true; C_Timer.After(0.1, LoadStep) end
+  return false
+end
+local function TallyFrom(days)
+  local now = time()
+  return math.min(now - days * 86400, ns.db.craftLogSince or now, now - 60 * 86400)
+end
+ns.On("Init", function() C_Timer.After(6, function() S.HistoryReady(TallyFrom(7)) end) end)
+function S.ForgetWeek() weekSales = nil end
+function S.WeekSold(name)
+  if not name or not S.HistoryReady(time() - 7 * 86400) then return nil end
+  if not (weekSales and GetTime() - weekSales.at < 30) then
+    weekSales = { at = GetTime() }
+    pcall(function()
+      if not (Journalator and Journalator.Archiving and Journalator.Archiving.GetRange and JOURNALATOR_ARCHIVE_TIMES) then return end
+      local from, Here, by = time() - 7 * 86400, HereCheck(), {}
+      for _, e in ipairs(Journalator.Archiving.GetRange(from, "Invoices") or {}) do
+        if e.invoiceType == "seller" and e.itemName and (e.time or 0) >= from and Here(e) then
+          local key = CleanName(e.itemName)
+          local w = by[key] or { n = 0, last = 0, failed = 0 }
+          w.n, w.last = w.n + (e.count or 1), math.max(w.last, e.time)
+          by[key] = w
+        end
+      end
+      for _, e in ipairs(Journalator.Archiving.GetRange(from, "Failures") or {}) do
+        if e.itemName and (e.time or 0) >= from and Here(e) then
+          local key = CleanName(e.itemName)
+          local w = by[key] or { n = 0, failed = 0 }
+          w.failed = w.failed + (e.count or 1)
+          by[key] = w
+        end
+      end
+      weekSales.by = by
+    end)
+  end
+  if not weekSales.by then return nil end
+  local w = weekSales.by[name]
+  return w and w.n or 0, w and w.last or nil, w and w.failed or 0
+end
+-- this week's success rate, counted like the one for all time: percent, how many sold, how many sold or came back.
+-- nil when nothing did (or Journalator can't say).
+function S.WeekSuccess(itemID)
+  local sold, _, failed = S.WeekSold((ns.GetItemInfo(itemID)))
+  if not sold then return nil end
+  local pct, all = S.SuccessRate({ sold = sold, failed = failed })
+  return pct, sold, all
+end
+
+-- vendored: Journalator's vendor sales (less what you bought back), added up once and kept, so its whole history
+-- isn't read again. ns.db.vendored[realm] = { upTo = time, items = { [itemID] = count } }
+local vendorDirty = true
+ns.RegisterEvent("MERCHANT_CLOSED", function() vendorDirty = true end)
+function S.Vendored(itemID)
+  if not (ns.db and itemID) then return 0 end
+  ns.db.vendored = ns.db.vendored or {}
+  local realm = GetRealmName() or "?"
+  local rec = ns.db.vendored[realm]
+  if vendorDirty and HasRecords() and S.HistoryReady(rec and rec.upTo or 0) then
+    vendorDirty = false
+    pcall(function()
+      local from, upTo = rec and rec.upTo or 0, time() - 2 -- (a sale in this very second may not all be written yet)
+      local Here, add = HereCheck(), {}
+      for _, e in ipairs(Journalator.Archiving.GetRange(from, "Vendoring") or {}) do
+        local sign = e.vendorType == "sell" and 1 or (e.vendorType == "buyback" and -1 or nil)
+        if sign and Here(e) and e.time > from then
+          local id = tonumber(type(e.itemLink) == "string" and e.itemLink:match("item:(%d+)") or nil)
+          if e.time > upTo then vendorDirty = true
+          elseif id then add[id] = (add[id] or 0) + sign * (tonumber(e.count) or 1) end
+        end
+      end
+      rec = rec or { items = {} }
+      for id, n in pairs(add) do rec.items[id] = (rec.items[id] or 0) + n end
+      rec.upTo = upTo
+      ns.db.vendored[realm] = rec
+    end)
+  end
+  return math.max(0, rec and rec.items[itemID] or 0)
+end
+
+-- disenchanted: nothing else records it, so it's counted here (from 2026-12-28 on). The game doesn't say which
+-- item the spell was cast on: it's the piece of gear that's gone from your bags right after.
+-- ns.db.disenchanted[realm] = { [itemID] = count }
+local DISENCHANT = 13262
+local deWatch
+local function BagGear()
+  local n = {}
+  local CC, instant = C_Container or {}, (C_Item and C_Item.GetItemInfoInstant) or GetItemInfoInstant
+  if not (CC.GetContainerNumSlots and CC.GetContainerItemInfo and instant) then return n end
+  for bag = 0, NUM_BAG_SLOTS or 4 do
+    for slot = 1, CC.GetContainerNumSlots(bag) or 0 do
+      local info = CC.GetContainerItemInfo(bag, slot)
+      if info and info.itemID then
+        local class = select(6, instant(info.itemID))
+        if class == 2 or class == 4 then n[info.itemID] = (n[info.itemID] or 0) + (info.stackCount or 1) end
+      end
+    end
+  end
+  return n
+end
+local function CheckDisenchanted()
+  local w = deWatch
+  if not (w and w.done) then return end
+  if GetTime() - w.done > 60 then deWatch = nil return end
+  local now = BagGear()
+  for id, n in pairs(w.before) do
+    if (now[id] or 0) < n then
+      deWatch = nil
+      -- bought from Disenchant deals to take apart: never meant to sell, so it says nothing about how it sells
+      local e = ns.DEBox and ns.DEBox.casting
+      if e and e.id == id and e.doneAt and time() - e.doneAt <= 60 then return end
+      local realm = GetRealmName() or "?"
+      ns.db.disenchanted = ns.db.disenchanted or {}
+      ns.db.disenchanted[realm] = ns.db.disenchanted[realm] or {}
+      ns.db.disenchanted[realm][id] = (ns.db.disenchanted[realm][id] or 0) + 1
+      ns.Fire("DataChanged", "tally")
+      return
+    end
+  end
+end
+ns.RegisterEvent("UNIT_SPELLCAST_START", function(_, unit, _, spellID)
+  if unit ~= "player" or spellID ~= DISENCHANT then return end
+  CheckDisenchanted() -- the one before, if its bag change hasn't been seen yet
+  deWatch = { before = BagGear() }
+end)
+ns.RegisterEvent("UNIT_SPELLCAST_SUCCEEDED", function(_, unit, _, spellID)
+  if unit == "player" and spellID == DISENCHANT and deWatch then deWatch.done = GetTime() end
+end)
+ns.RegisterEvent("BAG_UPDATE_DELAYED", CheckDisenchanted)
+function S.Disenchanted(itemID)
+  local r = ns.db and ns.db.disenchanted and ns.db.disenchanted[GetRealmName() or "?"]
+  return r and r[itemID] or 0
+end
+
+--[[ S.Fate(itemID, sale) -> { sold, vendored, de, pct = share of the ones gone that sold on the AH (nil: none gone
+  yet), posts = how many times one is posted before it sells (nil: none sold), text = "95% sold on AH" / "new" } ]]
+function S.Fate(itemID, sale)
+  local f = { sold = sale and (sale.soldCount or sale.sold) or 0, vendored = S.Vendored(itemID), de = S.Disenchanted(itemID) }
+  local gone = f.sold + f.vendored + f.de
+  if gone > 0 then
+    local pct = math.floor(f.sold / gone * 100 + 0.5)
+    -- 100% and 0% only when it's really all or none
+    if pct == 100 and f.sold < gone then pct = 99 elseif pct == 0 and f.sold > 0 then pct = 1 end
+    f.pct = pct
+  end
+  if sale and (sale.sold or 0) > 0 then f.posts = (sale.sold + (sale.failed or 0)) / sale.sold end
+  f.text = f.pct and (f.pct .. "% sold on AH") or (sale and "none sold yet" or "new")
+  return f
+end
+-- how many of the times you posted it sold, in percent (100% and 0% only when it's really all or none), and the times;
+-- nil when it was never posted. The Slow sellers card and the tooltips both use it.
+function S.SuccessRate(sale)
+  local sold = sale and sale.sold or 0
+  local all = sold + (sale and sale.failed or 0)
+  if all <= 0 then return nil, 0 end
+  local pct = math.floor(sold / all * 100 + 0.5)
+  if pct == 100 and sold < all then pct = 99 elseif pct == 0 and sold > 0 then pct = 1 end
+  return pct, all
+end
+-- the same in full, for the tooltips: { { left, right }, ... }
+function S.FateLines(f, sale)
+  local out = {}
+  if f.pct then
+    out[1] = { "Sold on AH", f.pct .. "%  ·  " .. ns.ShortNum(f.sold) .. " sold, " .. ns.ShortNum(f.vendored) .. " vendored"
+      .. (f.de > 0 and (", " .. ns.ShortNum(f.de) .. " disenchanted") or "") }
+  end
+  if sale then
+    local pct, all = S.SuccessRate(sale)
+    if pct then
+      out[#out + 1] = { "Sale success rate", pct .. "%  ·  " .. ns.ShortNum(sale.sold or 0) .. " of " .. ns.ShortNum(all) .. " posts" }
+    end
+  end
+  return out
+end
+
 -- ---------------------------------------------------------------- undercut check
 -- Your auctions (read when the auction house is open, remembered per character) against the newest
 -- lowest price Auctionator has for today. If the lowest is under yours, someone undercut you.
@@ -390,7 +644,7 @@ function S.ReadOwned()
   if not (C_AuctionHouse and C_AuctionHouse.GetNumOwnedAuctions) then return end
   local ok, n = pcall(C_AuctionHouse.GetNumOwnedAuctions)
   if not ok or not n then return end
-  local owned = {}
+  local owned, lots, byKey = {}, {}, {}
   for i = 1, n do
     local ok2, a = pcall(C_AuctionHouse.GetOwnedAuctionInfo, i)
     if ok2 and a and a.itemKey and a.itemKey.itemID and (a.status == nil or a.status == 0) and (a.buyoutAmount or 0) > 0 then
@@ -399,8 +653,15 @@ function S.ReadOwned()
       e.unit = math.min(e.unit, a.buyoutAmount)
       e.qty = e.qty + (a.quantity or 1)
       owned[id] = e
+      -- each price and end time on its own, for the gold on its way (S.Incoming): n auctions, qty items
+      local ends = time() + (tonumber(a.timeLeftSeconds) or 48 * 3600)
+      local key = id .. ":" .. a.buyoutAmount .. ":" .. math.floor(ends / 600)
+      local lot = byKey[key]
+      if not lot then lot = { id = id, unit = a.buyoutAmount, qty = 0, n = 0, ends = ends }; byKey[key] = lot; lots[#lots + 1] = lot end
+      lot.qty, lot.n, lot.ends = lot.qty + (a.quantity or 1), lot.n + 1, math.max(lot.ends, ends)
     end
   end
+  ns.char.lots = lots
   ns.char.owned = owned
   ns.char.ownedAt = time()
   ns.Fire("DataChanged", "owned")
@@ -442,6 +703,78 @@ function S.Undercuts()
     end
   end
   table.sort(out, function(a, b) return (a.unit - a.lowest) * a.qty > (b.unit - b.lowest) * b.qty end)
+  return out
+end
+
+-- ---------------------------------------------------------------- gold on its way
+-- what each character carries, for "gold you have now"
+local function SaveMoney() if ns.char and GetMoney then ns.char.money = GetMoney() end end
+ns.RegisterEvent("PLAYER_MONEY", SaveMoney)
+ns.RegisterEvent("PLAYER_ENTERING_WORLD", SaveMoney)
+local function MoneyOf(ch)
+  if ch == ns.char and GetMoney then return GetMoney() end
+  if ch.money then return ch.money end
+  -- a character you haven't logged in since this was added: Syndicator knows its gold
+  local api = Syndicator and Syndicator.API
+  if api and api.GetAllCharacters and api.GetByCharacterFullName then
+    local ok, m = pcall(function()
+      for _, full in ipairs(api.GetAllCharacters()) do
+        if full:gsub("%-.*$", "") == ch.name then return (api.GetByCharacterFullName(full) or {}).money end
+      end
+    end)
+    if ok then return m end
+  end
+end
+
+--[[ S.Incoming(full) -> if everything you have listed sells (all your characters on this realm):
+  net = gold you'd get after the 5% cut · auctions = how many (nil while a character's count isn't known yet)
+  chars = { { name, net, auctions, at }, ... } most first
+  full (the tooltip): profit = net of what you craft − its mats at today's prices · unpriced = items left out of it ·
+  have = gold on all your characters now
+Each character's auctions are as they were when it last had the auction house open; the ones that have run out
+since don't count. ]]
+function S.Incoming(full)
+  local out = { net = 0, auctions = 0, chars = {}, unpriced = 0, have = 0 }
+  local now, realm = time(), GetRealmName()
+  local made, log = full and S.KnownOutputs() or {}, ns.db.craftLog or {}
+  local each = {}
+  local function MatsEach(id) -- mats for one, or false
+    if each[id] == nil then
+      each[id] = false
+      local spellID, line = ns.Tooltip.PickRecipe(id)
+      local ok, row = pcall(function() return spellID and ns.Engine.Row(line, spellID, ns.Professions.Skill(line) or 0) end)
+      if ok and row and row.cost then each[id] = row.cost / (row.yield or 1) end
+    end
+    return each[id]
+  end
+  for _, ch in pairs(ns.db.characters or {}) do
+    if ch.realm == realm then
+      local lots = ch.lots
+      if not lots then -- read by an older version: no count and no end times (48 hours is the longest)
+        lots = {}
+        for id, o in pairs(ch.owned or {}) do lots[#lots + 1] = { id = id, unit = o.unit, qty = o.qty, ends = (ch.ownedAt or 0) + 48 * 3600 } end
+      end
+      local c = { name = ch.name, net = 0, auctions = 0, at = ch.ownedAt }
+      for _, l in ipairs(lots) do
+        if l.ends > now then
+          local net = l.unit * l.qty * ns.AH_CUT
+          c.net = c.net + net
+          c.auctions = c.auctions and l.n and c.auctions + l.n or nil
+          if full and (made[l.id] or log[l.id]) then
+            local mats = MatsEach(l.id)
+            if mats then out.profit = (out.profit or 0) + net - mats * l.qty else out.unpriced = out.unpriced + l.qty end
+          end
+        end
+      end
+      if c.net > 0 then
+        out.chars[#out.chars + 1] = c
+        out.net = out.net + c.net
+        out.auctions = out.auctions and c.auctions and out.auctions + c.auctions or nil
+      end
+      if full then out.have = out.have + (MoneyOf(ch) or 0) end
+    end
+  end
+  table.sort(out.chars, function(a, b) return a.net > b.net end)
   return out
 end
 
@@ -501,7 +834,7 @@ ns.On("Init", function() C_Timer.After(10, function() pcall(S.StartCraftLog) end
 -- Journalator records a sale when you open the mail with the gold, so it's exact up to your last mailbox visit.
 -- Uses Journalator's internal reader (no public API for this): if Journalator changes, the tally just hides.
 local tallyCache = {}
-function S.ClearTally() wipe(tallyCache) end
+function S.ClearTally() wipe(tallyCache); S.ForgetWeek() end
 -- which items a recipe uses (crafting mats)
 local reagentSet
 local function Reagents()
@@ -512,31 +845,24 @@ local function Reagents()
   end
   return reagentSet
 end
+-- does any recipe use it? (leather, bars, cured hides, armor kits)
+function S.IsMat(itemID) return Reagents()[itemID] == true end
 local function LinkID(link) return tonumber(type(link) == "string" and link:match("item:(%d+)") or nil) end
 
+-- second value: true while the records are still being unpacked
 function S.Tally(days)
   local hit = tallyCache[days]
   if hit and GetTime() - hit.at < 30 then return hit.t end
+  if not S.HistoryReady(TallyFrom(days)) then hurry = true; return nil, true end -- (you're looking: a bit faster)
   local t
   local ok = pcall(function()
     if not (Journalator and Journalator.Archiving and Journalator.Archiving.GetRange and JOURNALATOR_ARCHIVE_TIMES) then return end
     local now = time()
     local from = now - days * 86400
     local since = ns.db.craftLogSince or now
-    local readFrom = math.min(from, since, now - 60 * 86400)
+    local readFrom = TallyFrom(days)
     local realm = GetRealmName()
-    -- Journalator has saved this realm under more than one name over time ("CAMWOW US2 Realm 2 PvP", "PvP",
-    -- and blank): a record counts if it's this realm by name, has no realm, or is one of your characters here
-    local mine = {}
-    for _, ch in pairs(ns.db.characters or {}) do
-      if ch.name and (not ch.realm or ch.realm == realm) then mine[ch.name] = true end
-    end
-    local function Here(e)
-      if not e.time then return false end
-      local src = e.source
-      if not src or not src.realm or src.realm == "" or src.realm == realm then return true end
-      return src.character ~= nil and mine[src.character] == true
-    end
+    local Here = HereCheck()
     t = { from = from, crafted = 0, craftedSold = 0, vendorCrafted = 0, vendorSold = 0, enchant = 0, enchants = 0,
       mats = 0, lostDeposits = 0, otherSales = 0, otherSold = 0, otherBought = 0,
       depositsPaid = 0, depositsBack = 0 }

@@ -9,7 +9,14 @@ function P.DayOf(t) return math.floor((t - DAY0) / 86400) end
 
 local cache = {}
 P.version = 0 -- bumps whenever prices may have changed (lets heavy lists like Deals cache themselves)
-function P.Invalidate() wipe(cache); P.version = P.version + 1 end
+local nextCache, warmSoon -- (see "ahead of time" at the end)
+P.builtAt, P.builtDay = time(), P.Today()
+function P.Invalidate()
+  cache, nextCache = {}, nil
+  P.version = P.version + 1
+  P.builtAt, P.builtDay = time(), P.Today()
+  if warmSoon then warmSoon() end
+end
 
 local function API() return Auctionator and Auctionator.API and Auctionator.API.v1 end
 function P.HasAuctionator() return API() ~= nil and Auctionator.Database ~= nil end
@@ -263,3 +270,60 @@ ns.On("Init", function()
   end)
   if not ok then ns.Debug("could not hook Auctionator SetPrice") end
 end)
+
+-- ---------------------------------------------------------------- ahead of time (Moe, 2026-12-29: opening the window froze)
+-- Working out every price takes long enough to see. A new price, a sale or a recipe says so by itself, so opening the
+-- window keeps the prices it has. They're worked out a few at a time while you play, after login and after a scan.
+P.PER_FRAME = 40
+P.KEEP_SECS = 1800 -- a price also gets old by itself: after this, or on a new day, opening the window works them out again
+local function Items()
+  local list, seen = {}, {}
+  local mine = {}
+  for _, p in ipairs(ns.Professions.List()) do mine[p.line] = true end
+  local function Add(id) if id and not seen[id] then seen[id] = true; list[#list + 1] = id end end
+  for _, d in pairs(ns.RecipeData or {}) do
+    if mine[d.skillLine] then
+      Add(d.output and d.output.itemID)
+      for _, r in ipairs(d.reagents or {}) do Add(r.itemID) end
+    end
+  end
+  return list
+end
+-- go through the items a few each frame, not in combat; still() = false stops it
+local function Slowly(still, one, done)
+  local list, i = Items(), 0
+  local function Step()
+    if not still() then return end
+    if InCombatLockdown() then C_Timer.After(2, Step) return end
+    for _ = 1, P.PER_FRAME do
+      i = i + 1
+      if not list[i] then if done then done() end return end
+      one(list[i])
+    end
+    C_Timer.After(0, Step)
+  end
+  Step()
+end
+warmSoon = ns.Debounce(3, function()
+  local v = P.version
+  Slowly(function() return P.version == v end, P.Get)
+end)
+ns.On("Init", function() warmSoon() end)
+-- the window opens: with the prices there are. Old ones are worked out again beside them, then changed over at once
+function P.CatchUp()
+  if nextCache or (P.builtDay == P.Today() and time() - P.builtAt < P.KEEP_SECS) then return end
+  local mine = {}
+  nextCache = mine
+  Slowly(function() return nextCache == mine end, function(id)
+    local now = cache
+    cache = mine
+    local ok, err = pcall(P.Get, id)
+    cache = now
+    if not ok then ns.Report("price", err, true) end
+  end, function()
+    cache, nextCache = mine, nil
+    P.version = P.version + 1
+    P.builtAt, P.builtDay = time(), P.Today()
+    ns.Fire("DataChanged", "prices")
+  end)
+end

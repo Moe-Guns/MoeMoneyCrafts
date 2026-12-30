@@ -36,4 +36,5 @@ Enchanting.lua
 Toasts.lua
 Cooldowns.lua
 Tooltip.lua
+Stock.lua
 Minimap.lua

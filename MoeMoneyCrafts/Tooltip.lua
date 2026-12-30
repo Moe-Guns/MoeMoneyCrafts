@@ -5,7 +5,7 @@ ns.Tooltip = Tip
 
 -- the big line: PROFIT +1g 20s each (green) / LOSS -35s each (red), in the tooltip's header font so it
 -- stands out at a glance; the font goes back to normal when the tooltip is reused
-local bigLines = {}
+local bigLines = {} -- [tooltip] = its big lines (closing one tooltip leaves another one's alone)
 function Tip.Headline(tooltip, profit, each, tag)
   if not (tooltip and profit) then return end
   local good = profit >= 0
@@ -26,18 +26,18 @@ function Tip.MakeBig(tooltip, r, g, b)
   if fs and fs.SetFontObject and GameTooltipHeaderText then
     fs:SetFontObject(GameTooltipHeaderText)
     if fs.SetTextColor then fs:SetTextColor(r, g, b) end
-    bigLines[#bigLines + 1] = fs
+    bigLines[tooltip] = bigLines[tooltip] or {}
+    table.insert(bigLines[tooltip], fs)
     if not Tip.hooked then
       Tip.hooked = {}
     end
     if not Tip.hooked[tooltip] and tooltip.HookScript then
       Tip.hooked[tooltip] = true
       tooltip:HookScript("OnTooltipCleared", function()
-        for i = #bigLines, 1, -1 do
-          local f = bigLines[i]
+        for _, f in ipairs(bigLines[tooltip] or {}) do
           if f.SetFontObject and GameTooltipText then f:SetFontObject(GameTooltipText) end
-          bigLines[i] = nil
         end
+        bigLines[tooltip] = nil
       end)
     end
   end
@@ -94,7 +94,8 @@ local function PickRecipe(itemID)
   return spellID, ns.RecipeData[spellID].skillLine, false
 end
 
--- the tooltip in sections, always in the same order: headline, Profit (with the next step), Market, Your sales
+-- the tooltip in sections, always in the same order: headline, Profit, Market, Your sales, then what
+-- you have and the next step
 local GOLD = { 0.89, 0.71, 0.29 }
 local function Section(tt, title)
   tt:AddLine(" ")
@@ -116,6 +117,8 @@ function Tip.Earned(row)
 end
 -- the big green/red line at the top of Profit: "EARNED SO FAR  +27s 21c   (13 sold)"
 function Tip.EarnedLine(tt, row)
+  -- only for things you make: leather you bought and sold on never "earned" minus the mats of a recipe
+  if row.itemID and (Tip.AsItem(row) or not (row.known or ns.Sales.KnownOutputs()[row.itemID])) then return end
   local earned, count = Tip.Earned(row)
   if not earned then return end
   local good = earned >= 0
@@ -125,19 +128,27 @@ function Tip.EarnedLine(tt, row)
   Tip.MakeBig(tt, good and 0.25 or 1, good and 0.95 or 0.3, good and 0.35 or 0.3)
 end
 
--- Your sales: your own record (Journalator) + what you hold. Skipped when there's nothing to say.
-local function SalesSection(tt, row)
+-- Is making it beside the point? A recipe you don't know that wouldn't pay, or a crafting mat that costs more to
+-- make than it sells for: its tooltip is about the item in your hand (sell it, or craft something with it), not
+-- about making it. (Rugged Leather said LOSS, CRAFT IT and "don't make more" at once — Moe, 2026-12-28)
+function Tip.AsItem(row)
+  if row.noItem or not row.itemID or (row.profit and row.profit >= 0) then return false end
+  return not row.known or ns.Sales.IsMat(row.itemID)
+end
+
+-- Your sales: your own record (Journalator) + what you hold (unless noStock: the tooltip ends with that).
+-- Skipped when there's nothing to say.
+local function SalesSection(tt, row, noStock)
   if row.noItem then return end
   local S = ns.Sales
   local s = row.sale
-  local st = row.itemID and S.Stock(row.itemID) or { total = 0 }
+  local st = row.itemID and not noStock and S.Stock(row.itemID) or { total = 0 }
   local r = row.itemID and S.Recent(row.itemID)
-  if not s and st.total == 0 then return end
+  local fate = S.Fate(row.itemID, s)
+  if not s and st.total == 0 and not fate.pct then return end
   Section(tt, "Your sales")
+  for _, l in ipairs(S.FateLines(fate, s)) do Line(tt, l[1], l[2]) end
   if s then
-    local pct = math.floor((s.rate or 0) * 100 + 0.5)
-    local c = pct >= 50 and GREEN or (pct >= 25 and { 0.96, 0.8, 0.33 } or RED)
-    Line(tt, "Sold / expired", s.sold .. " / " .. s.failed .. "  (" .. pct .. "%)", c[1], c[2], c[3])
     if s.mean then Line(tt, "Your average", ns.FormatMoney(s.mean, true)) end
   end
   if r and r.lastSold then
@@ -164,24 +175,14 @@ local function MarketSection(tt, itemID)
   if u then Line(tt, "Undercut", "yours " .. M(u.unit) .. " · lowest " .. M(u.lowest), RED[1], RED[2], RED[3]) end
 end
 
--- the next step for one you've made: best way to sell it, the other options, and a stop warning
-local function NextStep(tt, row, bound)
-  if bound and row.itemID then
-    -- this one is soulbound: what's left is vendor or disenchant
-    Tip.BestUse(tt, row.itemID, ns.Sales.Disenchant(row.itemID), nil, true)
-    return
+-- the end of the tooltip, the same as a recipe card's: in stock, next step, vendor price. No price to post at: you
+-- pick that when you're there (Moe, 2026-12-29). into: what the big line says to make from it, if it does.
+local function StockLines(tt, row, into)
+  ns.UI.AddStockLines(tt, row, into)
+  local de = ns.Sales.Disenchant(row.itemID)
+  if de and not de.can and de.value > 0 then
+    tt:AddLine("Disenchant ≈ " .. ns.FormatMoney(de.value, true) .. (de.unpriced and "+" or "") .. " (no enchanter)", DIM[1], DIM[2], DIM[3])
   end
-  local a = ns.Sales.Advice(row)
-  if not a then return end
-  local M = function(c) return ns.FormatMoney(c, true) end
-  Line(tt, "Next step", a.text, GREEN[1], GREEN[2], GREEN[3])
-  local alt = {}
-  if a.suggested then alt[#alt + 1] = "AH " .. M(a.suggested) end
-  if a.vendor > 0 then alt[#alt + 1] = "vendor " .. M(a.vendor) end
-  if a.de then alt[#alt + 1] = "disenchant ≈ " .. M(a.de.value) .. (a.de.unpriced and "+" or "") .. (a.de.mine and "" or " (no enchanter)") end
-  if #alt > 0 then tt:AddLine("    " .. table.concat(alt, " · "), DIM[1], DIM[2], DIM[3], true) end
-  if a.warn then tt:AddLine("  " .. a.warn, 0.96, 0.8, 0.33, true) end
-  if a.stopMaking then tt:AddLine("  No way of selling it covers the mats now — don't make more.", RED[1], RED[2], RED[3], true) end
 end
 Tip.SalesSection, Tip.MarketSection = SalesSection, MarketSection
 Tip.PickRecipe = PickRecipe -- (the recipe that makes an item: one you know first)
@@ -230,10 +231,11 @@ Tip.DEAD_AFTER = 3
 -- Turn it into something you can make: of the recipes THIS character knows that use this item, the one that gets
 -- the most out of each one (what the product sells for, after the cut, minus the recipe's other mats, per one of
 -- these). nil if none. { spellID, line, name, each = value per one of this item, qty = how many one craft uses }
-local intoCache = {}
+local intoCache, intoGen = {}, nil
 function Tip.CraftInto(itemID)
   if not (itemID and ns.char and ns.char.known) then return nil end
-  local key = itemID .. ":" .. (ns.Prices.version or 0)
+  if intoGen ~= ns.Engine.gen then intoCache, intoGen = {}, ns.Engine.gen end -- any price changed: work it out again
+  local key = itemID
   local hit = intoCache[key]
   if hit and GetTime() - hit.t < 30 then return hit.v or nil end
   local best
@@ -271,7 +273,67 @@ function Tip.CraftInto(itemID)
   return best
 end
 
-function Tip.BestUse(tt, itemID, de, p, bound, link)
+-- a vendor price the game hasn't loaded yet: ask for it, and draw the tooltip again once it's here
+function Tip.Await(tt, itemID, own)
+  if ns.Prices.VendorSell(itemID) ~= nil or not (C_Item and C_Item.RequestLoadItemDataByID) then return end
+  Tip.waiting = { id = itemID, tt = tt, owner = tt.GetOwner and tt:GetOwner() or nil, own = own }
+  pcall(C_Item.RequestLoadItemDataByID, itemID)
+end
+ns.RegisterEvent("GET_ITEM_INFO_RECEIVED", function(_, itemID)
+  local w = Tip.waiting
+  if not w or w.id ~= itemID then return end
+  Tip.waiting = nil
+  if InCombatLockdown() or not w.owner or not w.tt:IsShown() or w.tt:GetOwner() ~= w.owner then return end
+  if w.own then
+    local enter = w.owner.GetScript and w.owner:GetScript("OnEnter")
+    if enter then pcall(enter, w.owner) end
+  elseif w.tt.RefreshData then pcall(w.tt.RefreshData, w.tt) end
+end)
+
+-- the same big line for something you can make: the recipe list's own answer (Sales.Advice), so both say the same
+function Tip.BestMade(tt, row)
+  local a = ns.Sales.Advice(row)
+  local opts = {}
+  -- (the same price as "Sells for" and the recipe list: the lower of now and usual, not just today's)
+  local p = row.itemID and ns.Prices.Get(row.itemID)
+  local net = a and a.ahNet and (p and p.sell and p.sell * ns.AH_CUT - (a.depositLoss or 0) or a.ahNet)
+  if net then opts[#opts + 1] = { k = "ah", v = net, text = "SELL ON AH", next = "AH ", c = { 0.25, 0.95, 0.35 } } end
+  if a and a.vendor > 0 then opts[#opts + 1] = { k = "vendor", v = a.vendor, text = "VENDOR IT", next = "vendor ", c = { 1, 0.82, 0.3 } } end
+  if a and a.de and a.de.can then opts[#opts + 1] = { k = "de", v = a.de.value, text = "DISENCHANT", next = "disenchant ", c = { 0.75, 0.55, 1 } } end
+  local into = Tip.CraftInto(row.itemID)
+  if into and into.each > 0 and not into.slow then
+    opts[#opts + 1] = { v = into.each, text = into.line == 185 and "COOK IT" or "CRAFT IT", next = "make it ", c = { 0.35, 0.85, 1 }, into = into }
+  end
+  if #opts == 0 then return nil end
+  table.sort(opts, function(x, y) return x.v > y.v end)
+  -- a near tie between selling, vendoring and disenchanting goes the way "Next step" says (a copper apart either way)
+  local key = a and a.best
+  if opts[2] and not opts[1].into and opts[1].k ~= key and opts[2].k == key and opts[1].v - opts[2].v < 2 then opts[1], opts[2] = opts[2], opts[1] end
+  local best, other = opts[1], opts[2]
+  if best.v <= 0 then return nil end
+  if other and other.v <= 0 then other = nil end -- (one that loses money is no runner-up)
+  local M = function(c) return ns.FormatMoney(c, true) end
+  local c = best.c
+  tt:AddDoubleLine(string.format("|cff%02x%02x%02x", c[1] * 255, c[2] * 255, c[3] * 255) .. best.text .. "  " .. M(best.v) .. (best.into and " each" or "") .. "|r",
+    other and ("|cff9a9da4next: " .. other.next .. M(other.v) .. "|r") or "", c[1], c[2], c[3], 0.75, 0.75, 0.75)
+  Tip.MakeBig(tt, c[1], c[2], c[3])
+  if best.into then tt:AddLine("  » " .. best.into.name .. (best.into.qty > 1 and (" (" .. best.into.qty .. " per craft)") or ""), 0.35, 0.85, 1, true) end
+  return best.into and "craft" or a.best
+end
+
+-- craft it, or sell the mats you have: one line, only when you own some of them
+function Tip.CraftOrSell(tt, row)
+  local sells, gain, all = ns.Engine.CraftOrSell(row)
+  if not sells then return end
+  local M = function(c) return ns.FormatMoney(c, true) end
+  local good = gain > 0
+  tt:AddLine("Your mats" .. (all and "" or " so far") .. " would sell for " .. M(sells) .. ". "
+    .. (good and ("Crafting makes " .. M(gain) .. " more.") or gain > -1 and "Crafting makes no more than that." or ("Selling them makes " .. M(-gain) .. " more.")),
+    good and GREEN[1] or RED[1], good and GREEN[2] or RED[2], good and GREEN[3] or RED[3], true)
+end
+
+-- short = only the big line (our own windows)
+function Tip.BestUse(tt, itemID, de, p, bound, link, short)
   p = p or ns.Prices.Get(itemID)
   local M = function(c) return ns.FormatMoney(c, true) end
   local vendor = ns.Prices.VendorSell(itemID) or 0
@@ -296,7 +358,7 @@ function Tip.BestUse(tt, itemID, de, p, bound, link)
     local word = into.line == 185 and "COOK IT" or "CRAFT IT"
     opts[#opts + 1] = { k = "craft", v = into.each, show = into.each, text = word, into = into }
   end
-  if #opts == 0 or (#opts < 2 and not bound and not dead) then return nil end
+  if #opts == 0 then return nil end -- (one way to sell it is still an answer)
   table.sort(opts, function(a, b) return a.v > b.v end)
   local best = opts[1]
   local held = false -- the AH won on paper but few would buy it: not by 3×, so the next best thing
@@ -314,6 +376,7 @@ function Tip.BestUse(tt, itemID, de, p, bound, link)
   elseif dead then right = "AH " .. M(net) .. " (not selling)" end
   tt:AddDoubleLine(hex .. best.text .. "  " .. M(best.show) .. (best.k == "craft" and " each" or "") .. "|r", right ~= "" and ("|cff9a9da4next: " .. right .. "|r") or "", c[1], c[2], c[3], 0.75, 0.75, 0.75)
   Tip.MakeBig(tt, c[1], c[2], c[3])
+  if short then return best.k, held and "few" or nil end
   -- what to make, and by how much it beats the next best way
   local craftOpt
   for _, o in ipairs(opts) do if o.k == "craft" then craftOpt = o end end
@@ -321,7 +384,7 @@ function Tip.BestUse(tt, itemID, de, p, bound, link)
     local into = craftOpt.into
     if best.k == "craft" then
       local gain = next and (into.each - (next.k == "ah" and next.show or next.v)) or nil
-      tt:AddLine("  → " .. into.name .. (into.qty > 1 and (" (" .. into.qty .. " per craft)") or "") .. (gain and gain > 0 and ("  |cff66d17a+" .. M(gain) .. " each over " .. (next.k == "ah" and "the AH" or next.k == "de" and "disenchanting" or "vendoring") .. "|r") or "")
+      tt:AddLine("  » " .. into.name .. (into.qty > 1 and (" (" .. into.qty .. " per craft)") or "") .. (gain and gain > 0 and ("  |cff66d17a+" .. M(gain) .. " each over " .. (next.k == "ah" and "the AH" or next.k == "de" and "disenchanting" or "vendoring") .. "|r") or "")
         .. "  |cff9a9da4· you know it|r", 0.35, 0.85, 1, true)
     else
       tt:AddLine("  Making " .. into.name .. " gets " .. M(into.each) .. " each — less than " .. (best.k == "ah" and "the AH" or best.k == "de" and "disenchanting" or "vendoring") .. ".", 0.6, 0.6, 0.6, true)
@@ -344,6 +407,8 @@ end
 -- itemID: an item (or a pattern); recipeSpell: a recipe link someone sent you ([Tailoring: Green Woolen Bag])
 local function Add(tooltip, itemID, recipeSpell, link, bound)
   if ns.db.tooltip == false or Tip.suppress or not (itemID or recipeSpell) then return end
+  Tip.waiting = nil
+  if itemID and not recipeSpell then Tip.Await(tooltip, itemID) end
   local spellID, line, known, pattern
   if recipeSpell then
     spellID, pattern = recipeSpell, true
@@ -381,6 +446,7 @@ local function Add(tooltip, itemID, recipeSpell, link, bound)
   local K = ns.UI.Kit
   local yield = row.yield or 1
   local showMarket = not pattern or recipeSpell -- hovering a pattern: its item's market isn't what you're hovering
+  local ends = showMarket and not bound and row.itemID and not row.noItem -- ends with in stock / next step / vendor price
   tooltip:AddLine(" ")
   if pattern then
     tooltip:AddLine("Moe Money Crafts — crafting " .. (ns.Engine.RecipeName(row) or "this") ..
@@ -388,10 +454,25 @@ local function Add(tooltip, itemID, recipeSpell, link, bound)
   else
     tooltip:AddLine("Moe Money Crafts" .. (known and "" or "  |cff9a9da4(you don't know this recipe)|r"), GOLD[1], GOLD[2], GOLD[3])
   end
+  -- a mat, or something you can't make that wouldn't pay: what to do with the ones you have
+  if not pattern and Tip.AsItem(row) then
+    Tip.BestUse(tooltip, itemID, ns.Sales.Disenchant(itemID), nil, bound, link)
+    if known and row.cost then
+      tooltip:AddLine("  Making it loses " .. ns.FormatMoney(-row.profit / yield, true) .. " each (mats " .. ns.FormatMoney(row.cost / yield, true) .. ").", 0.6, 0.6, 0.6, true)
+    end
+    MarketSection(tooltip, itemID)
+    SalesSection(tooltip, row)
+    local scan = ns.Prices.LastScanTime()
+    if scan then tooltip:AddLine(" "); tooltip:AddLine("Prices from scan " .. ns.FormatAgo(time() - scan), 0.6, 0.6, 0.6) end
+    tooltip:Show()
+    return
+  end
   if row.missing or not row.cost then
     tooltip:AddLine("Craft cost: some mats aren't priced yet", 0.6, 0.6, 0.6)
+    local use = not pattern and not bound and Tip.BestMade(tooltip, row) or nil
     if showMarket and itemID then MarketSection(tooltip, itemID) end
-    SalesSection(tooltip, row)
+    SalesSection(tooltip, row, ends)
+    if ends then StockLines(tooltip, row, use == "craft" and Tip.CraftInto(row.itemID) or nil) end
     tooltip:Show()
     return
   end
@@ -411,7 +492,11 @@ local function Add(tooltip, itemID, recipeSpell, link, bound)
     end
   end
 
-  -- Profit: what it has made you so far (big), then a receipt per craft, then the next step
+  -- the one you're pointing at: sell, vendor, disenchant or make something from it
+  local use = not pattern and not bound and not row.noItem and Tip.BestMade(tooltip, row) or nil
+  if known then Tip.CraftOrSell(tooltip, row) end
+
+  -- Profit: what it has made you so far (big), then a receipt per craft
   Section(tooltip, "Profit (per craft)")
   if not row.noItem then Tip.EarnedLine(tooltip, row) end
   if row.noItem then
@@ -424,7 +509,7 @@ local function Add(tooltip, itemID, recipeSpell, link, bound)
   local anyLive = false
   for _, m in ipairs(row.mats or {}) do if ns.Engine.MatLive(m.itemID) then anyLive = true end end
   Line(tooltip, "Mats" .. (yield > 1 and (" (÷ " .. yield .. " made)") or ""), "-" .. K.Money(each) .. "  |cff9a9da4" .. (anyLive and "live AH" or "last scan") .. "|r", RED[1], RED[2], RED[3])
-  if row.depositLoss then Line(tooltip, "Lost deposits", "-" .. K.Money(row.depositLoss) .. "  |cff9a9da4per sale|r", RED[1], RED[2], RED[3]) end
+  if (row.depositLoss or 0) >= 0.5 then Line(tooltip, "Lost deposits", "-" .. K.Money(row.depositLoss) .. "  |cff9a9da4per sale|r", RED[1], RED[2], RED[3]) end
   if row.station then ns.UI.StationLines(tooltip, row) end
   if pattern and row.itemID then
     -- a pattern: the ITEM it makes, not the pattern itself
@@ -432,10 +517,12 @@ local function Add(tooltip, itemID, recipeSpell, link, bound)
     Line(tooltip, "Item it makes, on the AH", (n and (n .. " listed") or "not on your scan")
       .. (cheapest and (" · cheapest " .. K.Money(cheapest)) or "") .. "  |cff9a9da4" .. (live and "live" or "last scan") .. "|r")
   end
-  if showMarket then NextStep(tooltip, row, bound) end
+  -- this one is soulbound: what's left is vendor or disenchant
+  if showMarket and bound and row.itemID then Tip.BestUse(tooltip, row.itemID, ns.Sales.Disenchant(row.itemID), nil, true) end
 
   if showMarket then MarketSection(tooltip, itemID) end
-  SalesSection(tooltip, row)
+  SalesSection(tooltip, row, ends)
+  if ends then StockLines(tooltip, row, use == "craft" and Tip.CraftInto(row.itemID) or nil) end
   -- a pattern / recipe: which of your characters already know it, or could learn it
   if pattern then ns.UI.AddWhoKnows(tooltip, line, spellID) end
   local scan = ns.Prices.LastScanTime()

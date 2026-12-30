@@ -16,7 +16,6 @@ end
 
 AH.JUMP = 1.10 -- a quote more than 10% over the plan is stopped, not offered
 function AH.IsOpen() return AH.open end
-function AH.Searching() return inflight ~= nil or #queue > 0 end
 
 function AH.Pump()
   if not AH.open or inflight or #queue == 0 then return end
@@ -39,6 +38,7 @@ function AH.Pump()
       -- still nothing: stop waiting. Buying still works — the game quotes the real price first.
       tries[itemID] = nil
       AH.ladders[itemID] = { tiers = {}, kind = "commodity", time = time(), failed = true }
+      if ns.Engine and ns.Engine.Invalidate then ns.Engine.Invalidate() end -- its old live price is gone too
       ns.Fire("LadderUpdated", itemID)
     end
     AH.Pump()
@@ -128,6 +128,8 @@ ns.RegisterEvent("AUCTION_HOUSE_CLOSED", function()
   AH.KeepLate(AH.purchase)
   if AH.purchase and AH.purchase.stage ~= "buying" then pcall(C_AuctionHouse.CancelCommoditiesPurchase) end
   AH.purchase = nil
+  -- the live listings are gone: nothing keeps a price worked out from them while the rest uses your last scan
+  if ns.Engine and ns.Engine.Invalidate then ns.Engine.Invalidate() end
   ns.Fire("AHChanged", false)
 end)
 

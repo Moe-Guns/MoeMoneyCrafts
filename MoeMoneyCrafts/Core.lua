@@ -67,6 +67,12 @@ function ns.FormatAgo(seconds)
   return math.floor(seconds / 86400) .. "d ago"
 end
 
+-- the game hides some chat messages from add-ons ("secret" text): even looking inside one is an error. nil for those
+function ns.Readable(msg)
+  if type(msg) ~= "string" or (issecretvalue and issecretvalue(msg)) then return nil end
+  return msg
+end
+
 function ns.Clamp(v, lo, hi) if v < lo then return lo elseif v > hi then return hi end return v end
 
 -- run fn once, `delay` seconds after the last call (coalesces bursts)
@@ -128,6 +134,9 @@ function ns.SrcTag(src)
   if src == "AH" or src == "sold" then return "|cff9a9da4(AH)|r" end
   return ""
 end
+
+-- "a Tanning Rack", "an Anvil"
+function ns.A(word) return (word:find("^[AEIOUaeiou]") and "an " or "a ") .. word end
 
 function ns.Print(msg) print("|cffe2b54aMoe Money Crafts:|r " .. tostring(msg)) end
 
@@ -216,6 +225,8 @@ SlashCmdList.MOEMONEYCRAFTS = function(msg)
     ns.Fire("ToastToggle")
   elseif msg == "shrink" then
     ns.Fire("ShrinkToggle")
+  elseif msg == "strip" then
+    ns.Fire("StripToggle")
   elseif msg == "dock" then
     ns.Fire("DockToggle")
   elseif msg == "minimap" then

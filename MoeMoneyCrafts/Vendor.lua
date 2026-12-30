@@ -188,6 +188,33 @@ local function ScanMerchant()
   end
 end
 
+-- what you pay a merchant, however you buy (our button or a click on the merchant's own window): counted once the
+-- items are in your bags, so a purchase the game refused costs nothing
+local buying = {}
+local function OnMerchantBuy(index, quantity)
+  local itemID = GetMerchantItemID(index)
+  local price, stack, _, extended = MerchantItem(index)
+  if not (ns.char and itemID and price and price > 0) or extended or not ns.Sales.IsMat(itemID) then return end
+  stack = math.max(1, stack or 1)
+  local b = buying[itemID]
+  if not b then
+    b = { qty = 0, total = 0, have = ns.Inventory.Have(itemID) }
+    buying[itemID] = b
+    C_Timer.After(1.5, function()
+      buying[itemID] = nil
+      local got = math.min(b.qty, ns.Inventory.Have(itemID) - b.have)
+      if got > 0 then ns.Inventory.Purchase(itemID, got, b.total * got / b.qty, nil, b.have) end
+    end)
+  end
+  local n = quantity or stack
+  b.qty, b.total = b.qty + n, b.total + price * n / stack
+end
+ns.On("Init", function()
+  if hooksecurefunc and BuyMerchantItem then
+    hooksecurefunc("BuyMerchantItem", function(index, quantity) pcall(OnMerchantBuy, index, quantity) end)
+  end
+end)
+
 -- buy `qty` of an item from the open merchant (one click buys it all, a stack at a time)
 function V.Buy(itemID, qty)
   local index = V.MerchantIndex(itemID)

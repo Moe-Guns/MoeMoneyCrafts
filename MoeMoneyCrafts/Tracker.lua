@@ -11,7 +11,7 @@ local MAXREC = 40 -- most recipes in one batch (the left side scrolls)
 local WIDTH = 380
 -- a batch (2+ recipes) gets the wide window: recipes on the left, the picked one's mats on the right
 -- a fixed-size box; both sides scroll (mouse wheel), so a big batch never pushes Craft off the screen
-local WIDE, TALL, LEFTW, RIGHTX = 800, 560, 330, 360
+local WIDE, TALL, LEFTW, RIGHTX = 800, 480, 330, 360
 local RIGHTW = WIDE - RIGHTX - 20
 T.sel = nil -- the recipe picked on the left (spellID), nil = All recipes
 
@@ -139,7 +139,6 @@ end
 T.LearnCraft = LearnCraft
 -- (No countdown on the Craft button — it sped up and slowed down and was confusing (Moe, 2026-12-12). The time
 -- is a plain estimate on each recipe and in the title, and it updates as the box learns your real pace.)
-function T.CountdownLabel() end
 
 -- a job is a list of recipes (one, or a batch). j.line / j.spellID / j.qty / j.made always mirror
 -- the recipe being made right now (j.cur), so everything that only knows "the job" keeps working.
@@ -288,7 +287,7 @@ local function LogNew(j)
   ns.char.batchLog = ns.char.batchLog or {}
   local id = (ns.db.logSeq or 0) + 1
   ns.db.logSeq = id
-  local rec = { id = id, started = time(), status = "running", list = {}, earned = 0 }
+  local rec = { id = id, started = time(), status = "running", list = {}, earned = 0, real = true } -- (real: has T.LogReal)
   table.insert(ns.char.batchLog, 1, rec)
   while #ns.char.batchLog > LOGMAX do table.remove(ns.char.batchLog) end
   j.logId = id
@@ -326,9 +325,64 @@ local function LogEnd(j)
     for i, r in ipairs(ns.char.batchLog) do if r == rec then table.remove(ns.char.batchLog, i) break end end
   end
 end
-local function LogCraft(j, spellID)
+-- What a batch really cost: per recipe x.sells (after the cut, at that day's price), x.paid (mats you bought), x.had
+-- (mats without a record) and x.other (deposits you tend to lose, its share of a rack). A part made and used in the same
+-- batch isn't sold: its price comes off again and its mats move to the recipe that used it (x.out = the ones left).
+local function LogCost(rec, spellID, row, c)
+  local x
+  for _, r in ipairs(rec.list) do if r.spellID == spellID then x = r end end
+  if not x then return end
+  if not c or c.missing then rec.skipped = (rec.skipped or 0) + 1 return end
+  local d = ns.RecipeData[spellID]
+  for _, m in ipairs(d.reagents or {}) do
+    local need = m.quantity
+    for _, y in ipairs(rec.list) do
+      local yd = ns.RecipeData[y.spellID]
+      if y ~= x and need > 0 and y.out and yd and yd.output and yd.output.itemID == m.itemID then
+        local n = math.min(need, y.out.n)
+        local f = n / y.out.n
+        for _, k in ipairs({ "sells", "paid", "had", "other" }) do
+          local v = y.out[k] * f
+          y[k], y.out[k] = y[k] - v, y.out[k] - v
+        end
+        y.out.n, need, y.used = y.out.n - n, need - n, (y.used or 0) + n
+        if y.out.n < 0.001 then y.out = nil end
+      end
+    end
+  end
+  local yield = row.yield or 1
+  local sells, deposit = row.value or 0, (row.depositLoss or 0) * yield
+  x.sells, x.paid, x.had = (x.sells or 0) + sells, (x.paid or 0) + c.paid, (x.had or 0) + c.had
+  x.other = (x.other or 0) + deposit + (row.stationEach or 0)
+  if row.itemID and ns.Sales.IsMat(row.itemID) then
+    local o = x.out or { n = 0, sells = 0, paid = 0, had = 0, other = 0 }
+    o.n, o.sells, o.paid, o.had, o.other = o.n + yield, o.sells + sells, o.paid + c.paid, o.had + c.had, o.other + deposit
+    x.out = o
+  end
+end
+-- what one recipe of a record made you, and the whole record's sums: nil when nothing was counted (or it's an old one)
+function T.LogNet(x) return x.sells and (x.sells - x.paid - x.had - x.other) or nil end
+function T.LogReal(rec)
+  if not (rec and rec.real) then return nil end
+  local t = { sells = 0, paid = 0, had = 0, other = 0 }
+  local any = false
+  for _, x in ipairs(rec.list or {}) do
+    if x.sells then
+      any = true
+      for k, v in pairs(t) do t[k] = v + x[k] end
+    end
+  end
+  t.net = t.sells - t.paid - t.had - t.other
+  return any and t or nil
+end
+local function LogCraft(j, spellID, cost)
   local rec = j and j.logId and T.LogFind(j.logId)
   if not rec then return end
+  if rec.real then
+    local okR, row = pcall(ns.Engine.Row, ns.RecipeData[spellID] and ns.RecipeData[spellID].skillLine, spellID, 0)
+    if okR and row then LogCost(rec, spellID, row, cost) end
+    return
+  end
   local okR, row = pcall(ns.Engine.Row, ns.RecipeData[spellID] and ns.RecipeData[spellID].skillLine, spellID, 0)
   local p = okR and row and row.profit
   if not p then return end
@@ -347,8 +401,10 @@ function T.ResumeLog(id)
   for _, x in ipairs(rec.list) do
     list[#list + 1] = { line = x.line, spellID = x.spellID, qty = math.max(0, (x.planned or 0) - (x.made or 0)), made = x.made or 0 }
   end
-  if ns.char.lastJob and ns.char.lastJob.logId == id then ns.char.lastJob = nil end
-  ns.char.job = { list = list, logId = id }
+  local last = ns.char.lastJob
+  last = last and last.logId == id and last or nil
+  if last then ns.char.lastJob = nil end
+  ns.char.job = { list = list, logId = id, bought = last and last.bought, out = last and last.out }
   Sync(ns.char.job)
   ns.char.trackerMin = nil
   ns.UI.HideAll(); T.Show()
@@ -408,7 +464,7 @@ function T.SaveLast(j)
   if not (j and j.list and ns.char) then return end
   local copy = {}
   for _, e in ipairs(j.list) do copy[#copy + 1] = { line = e.line, spellID = e.spellID, qty = e.qty, made = e.made or 0, paused = e.paused } end
-  ns.char.lastJob = { list = copy, closed = time(), logId = j.logId }
+  ns.char.lastJob = { list = copy, closed = time(), logId = j.logId, bought = j.bought, out = j.out }
 end
 function T.Resume()
   if InCombatLockdown() then ns.Print("Can't open the box in combat — try again after.") return end
@@ -467,6 +523,7 @@ local function AfterBatchChange()
     if #j.list == 0 then T.Stop() else Sync(j); T.Refresh() end
   end
   if ns.UI.RefreshCraft then ns.UI.RefreshCraft() end
+  if ns.UI.BatchChanged then ns.UI.BatchChanged() end
 end
 function T.Remove(spellID)
   local list, active = T.Batch()
@@ -474,7 +531,10 @@ function T.Remove(spellID)
     if e.spellID == spellID then
       table.remove(list, i)
       local j = Job()
-      if active and j then j.cur = nil end
+      if active and j then
+        j.cur = nil
+        if j.bought then j.out = j.out or {}; j.out[#j.out + 1] = { line = e.line, spellID = e.spellID } end -- (its mats may be left over)
+      end
       if not active and #list == 0 then ns.char.batch = nil end
       AfterBatchChange()
       return true
@@ -495,6 +555,19 @@ function T.ClearBatch()
   if Job() then T.Stop() end
   ns.char.batch = nil
   if ns.UI.RefreshCraft then ns.UI.RefreshCraft() end
+  if ns.StockWindow then ns.StockWindow.BatchChanged() end
+end
+
+-- where the batch's tooltips open. Across the top of the screen there's no room above a button, so the game pushed the
+-- tooltip back down over it (Moe, 2026-12-28): there they hang under the block, to the right of what you point at.
+function T.TipAt(owner, anchor)
+  local bottom = T.BlockBottom()
+  local right = bottom and owner.GetRight and owner:GetRight()
+  if not right then GameTooltip:SetOwner(owner, anchor) return end
+  GameTooltip:SetOwner(owner, "ANCHOR_NONE")
+  GameTooltip:ClearAllPoints()
+  local sc = GameTooltip:GetEffectiveScale() or 1
+  GameTooltip:SetPoint("TOPLEFT", UIParent, "BOTTOMLEFT", (right * (owner:GetEffectiveScale() or 1) + 8) / sc, (bottom - 4) / sc)
 end
 
 -- the item itself (stats, armor, what it gives) in a second tooltip beside the batch row's tooltip
@@ -516,9 +589,10 @@ end
 function T.HideItemTip() if itemTip then itemTip:Hide() end end
 
 -- ---------------------------------------------------------------- needed nearby (Tanning Rack, Iron Oven, Anvil…)
--- What the batch's recipes need nearby or in your bags, one line each, at the top of the right side: whether
--- you have it, what it costs, Buy (AH / merchant), Make (if you know a recipe for it). Hovering a line lights
--- up the recipes that need it.
+-- What the batch's recipes need nearby or in your bags: a small icon each beside the right side's header, its edge
+-- green (have it), red (missing), gold (in your bags, place it) or gray (can't tell yet). Something missing that you
+-- can buy or make also gets one slim line under the header with Buy (AH / merchant) and Make until you have it.
+-- Hovering either lights up the recipes that need it.
 local NEED_MAX, NEED_H = 6, 28
 -- tools that count once they're in your bags
 local NEED_TOOLS = { ["Blacksmith Hammer"] = 5956, ["Arclight Spanner"] = 6219, ["Flint and Tinder"] = 4471,
@@ -528,6 +602,11 @@ local NEED_TOOLS = { ["Blacksmith Hammer"] = 5956, ["Arclight Spanner"] = 6219, 
 local NEED_PLACES = { Anvil = "any town with a blacksmith", Forge = "any town with a blacksmith",
   ["Black Forge"] = "Blackrock Depths", ["Black Anvil"] = "Blackrock Depths", ["Arcane Forge"] = "Silvermoon / Exodar",
   ["Alchemy Lab"] = "next to an alchemy trainer", ["Cooking Fire"] = "light one: Cooking › Camping › Basic Campfire" }
+-- (places aren't items, so they have no icon of their own)
+local NEED_ICONS = { Anvil = "Interface\\Icons\\Trade_BlackSmithing", ["Black Anvil"] = "Interface\\Icons\\Trade_BlackSmithing",
+  Forge = "Interface\\Icons\\Spell_Fire_Fire", ["Black Forge"] = "Interface\\Icons\\Spell_Fire_Fire", ["Arcane Forge"] = "Interface\\Icons\\Spell_Fire_Fire",
+  ["Alchemy Lab"] = "Interface\\Icons\\Trade_Alchemy", ["Cooking Fire"] = "Interface\\Icons\\INV_Misc_Food_15" }
+local NEED_EDGE = { ok = { 0.40, 0.82, 0.48 }, missing = { 0.92, 0.38, 0.38 }, place = { 0.96, 0.80, 0.33 }, unknown = { 0.45, 0.46, 0.50 } }
 -- a better tool does the job of a lesser one: any higher runed rod works where a lower one is asked for
 local NEED_BETTER = {
   ["Runed Copper Rod"] = { 6339, 11130, 11145, 16207 },
@@ -639,48 +718,69 @@ function T.HighlightNeed(spells)
     if rr.needHl then rr.needHl:SetShown(spells ~= nil and e ~= nil and spells[e.spellID] == true) end
   end
 end
+-- "ok" (nearby / tool in bags), "place" (in your bags, put it down), "missing", or "unknown" (window closed)
+function T.NeedState(n)
+  if n.ok then return "ok" end
+  if n.have > 0 then return "place" end
+  if n.met == false or n.tool then return "missing" end
+  return "unknown"
+end
+local function NeedTip(owner, n)
+  if not n then return end
+  T.HighlightNeed(n.spells)
+  T.TipAt(owner, "ANCHOR_LEFT")
+  GameTooltip:AddLine(n.name)
+  local names = {}
+  for spellID in pairs(n.spells) do
+    local okR, row = pcall(ns.Engine.Row, ns.RecipeData[spellID].skillLine, spellID, 0)
+    names[#names + 1] = (okR and row and ns.Engine.RecipeName(row)) or tostring(spellID)
+  end
+  table.sort(names)
+  GameTooltip:AddLine("Needed by: " .. table.concat(names, ", "), 1, 1, 1, true)
+  if n.tool and n.have > 0 then GameTooltip:AddLine(n.better and ("In your bags: " .. K.ItemName(n.better)) or "In your bags.", 0.4, 0.82, 0.48)
+  elseif n.met == true then GameTooltip:AddLine("There's one nearby.", 0.4, 0.82, 0.48)
+  elseif n.tool then GameTooltip:AddLine("Not in your bags.", 0.92, 0.38, 0.38)
+  elseif n.met == false then GameTooltip:AddLine("Not nearby.", 0.92, 0.38, 0.38)
+  else GameTooltip:AddLine("Open the profession window to check if one is nearby.", 0.6, 0.6, 0.6, true) end
+  if n.place then GameTooltip:AddLine("Where: " .. n.place, 0.6, 0.6, 0.6, true) end
+  if n.itemID and not n.tool and n.have > 0 then GameTooltip:AddLine("You have " .. n.have .. " in your bags — place one to use it.", 0.96, 0.8, 0.33, true) end
+  GameTooltip:Show()
+end
 local function BuildNeeds()
   local C = K.C
+  local function leave() GameTooltip:Hide(); T.HighlightNeed(nil) end
+  -- the icons, on the right side's header line
+  local rh = frame.rhead
+  frame.needIcons = {}
+  for i = 1, NEED_MAX do
+    local ic = CreateFrame("Button", nil, rh)
+    ic:SetSize(22, 22)
+    ic.edge = ic:CreateTexture(nil, "BACKGROUND"); ic.edge:SetAllPoints()
+    ic.icon = ic:CreateTexture(nil, "ARTWORK"); ic.icon:SetPoint("TOPLEFT", 2, -2); ic.icon:SetPoint("BOTTOMRIGHT", -2, 2)
+    ic.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+    ic:SetScript("OnEnter", function(self) NeedTip(self, rawget(self, "need")) end)
+    ic:SetScript("OnLeave", leave)
+    ic:Hide()
+    frame.needIcons[i] = ic
+  end
+  rh.nearby = K.Text(rh, 11, C.dim); rh.nearby:SetText("Nearby"); rh.nearby:Hide()
+  -- the slim lines: only what's missing and can be bought or made
   local box = CreateFrame("Frame", nil, frame, "BackdropTemplate")
   K.Paint(box, { 0.14, 0.12, 0.07, 1 }, { 0.42, 0.35, 0.14, 1 })
-  box.head = K.Text(box, 11, C.accent); box.head:SetPoint("TOPLEFT", 8, -6)
-  box.head:SetText("NEEDED NEARBY")
   box.lines = {}
   for i = 1, NEED_MAX do
     local l = CreateFrame("Button", nil, box)
     l:SetHeight(NEED_H - 2)
-    l:SetPoint("TOPLEFT", 6, -20 - (i - 1) * NEED_H); l:SetPoint("RIGHT", -6, 0)
+    l:SetPoint("TOPLEFT", 6, -4 - (i - 1) * NEED_H); l:SetPoint("RIGHT", -6, 0)
     l.icon = l:CreateTexture(nil, "ARTWORK"); l.icon:SetSize(20, 20); l.icon:SetPoint("LEFT", 2, 0)
     l.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
     l.make = K.Button(l, 52, 22, "Make", 11); l.make:SetPoint("RIGHT", 0, 0)
     l.buy = K.Button(l, 84, 22, "", 11); l.buy:SetPoint("RIGHT", l.make, "LEFT", -4, 0)
     if l.buy.SetMotionScriptsWhileDisabled then l.buy:SetMotionScriptsWhileDisabled(true) end
-    l.name = K.Text(l, 12, C.text); l.name:SetPoint("LEFT", l.icon, "RIGHT", 6, 0); l.name:SetWidth(130); l.name:SetWordWrap(false)
-    l.state = K.Text(l, 11, C.dim); l.state:SetPoint("LEFT", l.name, "RIGHT", 4, 0); l.state:SetPoint("RIGHT", l.buy, "LEFT", -4, 0)
-    l.state:SetWordWrap(false)
+    l.name = K.Text(l, 12, C.text); l.name:SetPoint("LEFT", l.icon, "RIGHT", 6, 0); l.name:SetPoint("RIGHT", l.buy, "LEFT", -4, 0); l.name:SetWordWrap(false)
     l.buy:SetScript("OnClick", function() T.NeedBuy(l.need) end)
     l.make:SetScript("OnClick", function() T.NeedMake(l.need) end)
-    local function enter(self)
-      local n = l.need
-      if not n then return end
-      T.HighlightNeed(n.spells)
-      GameTooltip:SetOwner(self, "ANCHOR_LEFT")
-      GameTooltip:AddLine(n.name)
-      local names = {}
-      for spellID in pairs(n.spells) do
-        local okR, row = pcall(ns.Engine.Row, ns.RecipeData[spellID].skillLine, spellID, 0)
-        names[#names + 1] = (okR and row and ns.Engine.RecipeName(row)) or tostring(spellID)
-      end
-      table.sort(names)
-      GameTooltip:AddLine("Needed by: " .. table.concat(names, ", "), 1, 1, 1, true)
-      if n.met == true then GameTooltip:AddLine("There's one nearby.", 0.4, 0.82, 0.48)
-      elseif n.met == false then GameTooltip:AddLine("Not nearby.", 0.92, 0.38, 0.38)
-      else GameTooltip:AddLine("Open the profession window to check if one is nearby.", 0.6, 0.6, 0.6, true) end
-      if n.place then GameTooltip:AddLine("Where: " .. n.place, 0.6, 0.6, 0.6, true) end
-      if n.itemID and not n.tool and n.have > 0 then GameTooltip:AddLine("You have " .. n.have .. " in your bags — place one to use it.", 0.96, 0.8, 0.33, true) end
-      GameTooltip:Show()
-    end
-    local function leave() GameTooltip:Hide(); T.HighlightNeed(nil) end
+    local function enter(self) NeedTip(self, rawget(l, "need")) end
     l:SetScript("OnEnter", enter); l:SetScript("OnLeave", leave)
     l.buy:SetScript("OnEnter", enter); l.buy:SetScript("OnLeave", leave)
     l.make:SetScript("OnEnter", enter); l.make:SetScript("OnLeave", leave)
@@ -690,36 +790,55 @@ local function BuildNeeds()
   box:Hide()
   frame.needBox = box
 end
--- fill the lines; returns the height the block takes (0 = nothing needed)
+-- the icons (right = room to leave for the Pause button); the header's name gets what's left of the line
+function T.LayoutNeedIcons(right)
+  local rh, needs = frame.rhead, T.needs or {}
+  local n = math.min(#needs, NEED_MAX)
+  for i, ic in ipairs(frame.needIcons) do
+    if i <= n then
+      ic:ClearAllPoints(); ic:SetPoint("TOPRIGHT", rh, "TOPRIGHT", -right - (n - i) * 26, 2)
+      ic:Show()
+    else ic:Hide() end
+  end
+  rh.nearby:SetShown(n > 0)
+  if n > 0 then rh.nearby:ClearAllPoints(); rh.nearby:SetPoint("RIGHT", frame.needIcons[1], "LEFT", -6, 0) end
+  rh.name:SetWidth((T.paneW or RIGHTW) - right - (n > 0 and (n * 26 + 48) or 0) - 4)
+end
+-- fill the icons and the slim lines; returns the height the lines take (0 = none)
 function T.RefreshNeeds(j)
   local box = frame and frame.needBox
   if not box then return 0 end
   local needs = T.Needs(j)
   T.needs = needs
-  if #needs == 0 then box:Hide() return 0 end
+  local get = {} -- missing, and you can buy or make it
+  for i, ic in ipairs(frame.needIcons) do
+    local n = needs[i]
+    ic.need = n
+    if n then
+      ic.icon:SetTexture(n.itemID and ns.GetItemIcon(n.itemID) or NEED_ICONS[n.name] or 134400)
+      ic.state = T.NeedState(n)
+      ic.edge:SetColorTexture(unpack(NEED_EDGE[ic.state]))
+      if not n.ok and n.have == 0 and n.itemID and not n.place then
+        local unit, where, makeSpell = T.NeedPrice(n.itemID)
+        -- runed rods bind on pickup: never on the AH (Make only)
+        local buy = n.name:find("^Runed .* Rod$") == nil and (unit ~= nil or where == "AH")
+        if buy or makeSpell then get[#get + 1] = { n = n, buy = buy, unit = unit, where = where, makeSpell = makeSpell } end
+      end
+    end
+  end
   local p = ns.AH.purchase
   local search = {}
   for i, l in ipairs(box.lines) do
-    local n = needs[i]
+    local g = get[i]
+    local n = g and g.n
     l.need = n
     if n then
-      l.icon:SetTexture(n.itemID and ns.GetItemIcon(n.itemID) or 134400)
-      l.name:SetText(n.name) -- (the name the game uses for it; the item's own name may not be loaded yet)
-      local st
-      if n.met == true then st = "|cff66d17a✓ nearby|r"
-      elseif n.tool and n.have > 0 then st = n.better and ("|cff66d17a✓ " .. K.ItemName(n.better) .. "|r") or "|cff66d17a✓ in bags|r"
-      elseif n.have > 0 then st = "|cfff5cc55in bags — place it|r"
-      elseif n.met == false then st = "|cffeb6161✗ not nearby|r"
-      elseif n.place then st = "|cff9a9da4" .. n.place .. "|r"
-      else st = "|cff9a9da4needs one nearby|r" end
-      l.state:SetText(st)
-      local unit, where, makeSpell, makeUnit = T.NeedPrice(n.itemID)
-      local wantBuy = not n.ok and n.have == 0 and n.itemID ~= nil and not n.place
-      -- runed rods bind on pickup: never on the AH (Make only)
-      local bop = n.name:find("^Runed .* Rod$") ~= nil
-      l.buy:SetShown(wantBuy and not bop and (unit ~= nil or where == "AH"))
-      if l.buy:IsShown() then
-        if where == "vendor" then
+      local unit = g.unit
+      l.icon:SetTexture(ns.GetItemIcon(n.itemID) or 134400)
+      l.name:SetText("|cffeb6161Missing:|r " .. n.name) -- (the name the game uses for it; the item's own name may not be loaded yet)
+      l.buy:SetShown(g.buy)
+      if g.buy then
+        if g.where == "vendor" then
           if ns.Vendor.MerchantIndex(n.itemID) then l.buy:SetLabel("Buy " .. Compact(unit)); l.buy:Enable()
           else l.buy:SetLabel("|cff8cbfffVendor " .. Compact(unit) .. "|r"); l.buy:Disable() end
         elseif not ns.AH.IsOpen() then
@@ -732,16 +851,16 @@ function T.RefreshNeeds(j)
           search[#search + 1] = n.itemID
         end
       end
-      l.make:SetShown(wantBuy and makeSpell ~= nil)
-      if l.make:IsShown() then l.make:SetLabel(T.InBatch(makeSpell) and "|cff66d17aIn|r" or "Make") end
+      l.make:SetShown(g.makeSpell ~= nil)
+      if g.makeSpell then l.make:SetLabel(T.InBatch(g.makeSpell) and "|cff66d17aIn|r" or "Make") end
       l:Show()
     else
       l:Hide()
     end
   end
   if #search > 0 then ns.AH.Search(search) end
-  local shown = math.min(#needs, NEED_MAX)
-  local h = 20 + shown * NEED_H + 4
+  if #get == 0 then box:Hide() return 0 end
+  local h = #get * NEED_H + 6
   box:SetHeight(h)
   box:Show()
   return h + 6
@@ -751,7 +870,7 @@ end
 -- Take from mail and Buy vendor mats only bring what your free bag slots can hold: mats for whole crafts, in
 -- crafting order (the whole batch: first in line, then the next…; a recipe you picked: just that one), counting
 -- each mat by its stack (40 thread = 2 slots) and a slot for each piece of gear you'll make, craft by craft
--- (mats leave as gear comes in), keeping 3 slots spare.
+-- (mats leave as gear comes in), keeping 1 slot spare (it was 3 until 2026-12-28).
 -- The reagent bag is counted apart: it only takes crafting reagents (leather, cloth, thread…), never the gear you make.
 local function ReagentBagID() return Enum and Enum.BagIndex and Enum.BagIndex.ReagentBag or 5 end
 function T.FreeSlots()
@@ -806,17 +925,61 @@ end
 -- How much room a trip takes is worked out craft by craft: mats leave your bags as you craft and what you make
 -- comes in, so the most room you ever need is the busiest moment (usually the start — all the mats — or the
 -- end — all the gear). That peak has to fit in your free slots minus T.KEEP_FREE spare ones.
-T.KEEP_FREE = 3
+T.KEEP_FREE = 1
 local SEQ_MAX = 600
 function T.FitPlan(entries, free)
   free = free or T.FreeSlots()
   local limit = free - T.KEEP_FREE
   local out = { crafts = {}, total = 0, bring = {}, free = free, slots = 0, all = true }
+  -- A mat you make on the way (Medium Armor Kit) comes in as its own mats (Light Leather, thread), and those take the
+  -- room: 10 kits are one slot, the leather for them eight. The same choice as Take from mail (ExpandMade): what's in
+  -- your bags or the mail already made is used first.
+  local made, stock = {}, {}
+  local function MadeBy(id)
+    if made[id] == nil then
+      made[id] = false
+      local _, src = ns.Engine.MatCost(id, 0)
+      if src == "make" then
+        local _, _, ms = ns.Engine.MatOptions(id)
+        local d = ms and ns.RecipeData[ms]
+        if d and d.output and d.output.itemID == id then made[id] = d end
+      end
+    end
+    return made[id]
+  end
+  -- one craft: steps = what gets crafted, in order; need = what has to be brought for it (or is in your bags)
+  local function Steps(d, c, depth)
+    for _, r in ipairs(d.reagents or {}) do
+      local id, q = r.itemID, r.quantity
+      if not c.need[id] then c.need[id] = 0; c.ids[#c.ids + 1] = id end
+      if stock[id] == nil then stock[id] = (ns.GetItemCount(id) or 0) + (ns.Inventory.InMail(id) or 0) end
+      local md = depth < 2 and stock[id] < q and MadeBy(id)
+      if md then
+        while stock[id] < q do
+          Steps(md, c, depth + 1)
+          local y = math.max(1, md.output.quantity or 1)
+          stock[id] = stock[id] + y
+          c.need[id] = c.need[id] - y
+        end
+      end
+      stock[id] = stock[id] - q
+      c.need[id] = c.need[id] + q
+    end
+    c.steps[#c.steps + 1] = d
+  end
   -- the crafts in order, one by one
   local seq, want = {}, 0
   for _, e in ipairs(entries) do
     local d = ns.RecipeData[e.spellID]
-    if d then for _ = 1, e.qty or 0 do if #seq < SEQ_MAX then seq[#seq + 1] = { e.spellID, d } end end end
+    if d then
+      for _ = 1, e.qty or 0 do
+        if #seq < SEQ_MAX then
+          local c = { spellID = e.spellID, steps = {}, need = {}, ids = {} }
+          Steps(d, c, 0)
+          seq[#seq + 1] = c
+        end
+      end
+    end
     want = want + (e.qty or 0)
   end
   local have, st = {}, {}
@@ -831,9 +994,9 @@ function T.FitPlan(entries, free)
   local function Peak(n)
     local tot, ids = {}, {}
     for i = 1, n do
-      for _, r in ipairs(seq[i][2].reagents or {}) do
-        if not tot[r.itemID] then ids[#ids + 1] = r.itemID end
-        tot[r.itemID] = (tot[r.itemID] or 0) + r.quantity
+      for _, id in ipairs(seq[i].ids) do
+        if not tot[id] then ids[#ids + 1] = id end
+        tot[id] = (tot[id] or 0) + seq[i].need[id]
       end
     end
     local inR, inN, room, used = {}, {}, rFree, 0 -- per item: in the reagent bag / the normal bags; used: normal slots
@@ -874,16 +1037,17 @@ function T.FitPlan(entries, free)
       end
     end
     for _, id in ipairs(ids) do Track(id) end
-    for i = 1, n do local o = seq[i][2].output; if o and o.itemID then Track(o.itemID) end end
+    for i = 1, n do for _, d in ipairs(seq[i].steps) do local o = d.output; if o and o.itemID then Track(o.itemID) end end end
     local base = used -- what these items take up already
     for _, id in ipairs(ids) do local b = tot[id] - H(id); if b > 0 then Put(id, b) end end
     local peak = used - base
     for i = 1, n do
-      local d = seq[i][2]
-      for _, r in ipairs(d.reagents or {}) do Use(r.itemID, r.quantity) end
-      local o = d.output
-      if o and o.itemID then Put(o.itemID, o.quantity or 1) end
-      if used - base > peak then peak = used - base end
+      for _, d in ipairs(seq[i].steps) do
+        for _, r in ipairs(d.reagents or {}) do Use(r.itemID, r.quantity) end
+        local o = d.output
+        if o and o.itemID then Put(o.itemID, o.quantity or 1) end
+        if used - base > peak then peak = used - base end
+      end
     end
     return peak, tot
   end
@@ -895,7 +1059,7 @@ function T.FitPlan(entries, free)
     if Peak(mid) <= limit then lo = mid else hi = mid - 1 end
   end
   local peak, tot = Peak(lo)
-  for i = 1, lo do local sp = seq[i][1]; out.crafts[sp] = (out.crafts[sp] or 0) + 1 end
+  for i = 1, lo do local sp = seq[i].spellID; out.crafts[sp] = (out.crafts[sp] or 0) + 1 end
   out.total = lo
   out.all = lo >= want
   for id, n in pairs(tot) do local b = n - H(id); if b > 0 then out.bring[id] = b end end
@@ -987,6 +1151,40 @@ function T.FitVendorWant(j, only)
   end
   return any and want or {}, plan
 end
+-- what you've made for this batch that's still in your bags: how many, the slots it takes, and whether all of it is only
+-- worth a merchant's price. Not counted: something another recipe of the batch still uses.
+function T.Finished(j)
+  local n, slots, merchant, used, seen = 0, 0, true, {}, {}
+  for _, e in ipairs(j and j.list or {}) do
+    if (e.qty or 0) > 0 then
+      for _, r in ipairs(ns.RecipeData[e.spellID] and ns.RecipeData[e.spellID].reagents or {}) do used[r.itemID] = true end
+    end
+  end
+  for _, e in ipairs(j and j.list or {}) do
+    local o = ns.RecipeData[e.spellID] and ns.RecipeData[e.spellID].output
+    local id = o and o.itemID
+    if id and (e.made or 0) > 0 and not used[id] and not seen[id] then
+      seen[id] = true
+      local c = math.min(e.made * (o.quantity or 1), ns.GetItemCount(id) or 0)
+      if c > 0 then
+        n, slots = n + c, slots + math.ceil(c / math.max(1, Stack(id)))
+        local r = ns.Engine.Row(e.line, e.spellID, ns.Professions.Skill(e.line) or 0)
+        if not (r and r.valueSrc == "vendor") then merchant = false end
+      end
+    end
+  end
+  return n, slots, merchant and n > 0
+end
+-- Post before getting more mats (Moe, 2026-12-28: bags full of finished gear, and the step said to buy): when what you've
+-- made takes more slots than you have free and the rest of the batch doesn't fit. Returns the step's text, or nil.
+function T.PostFirst(j)
+  local n, slots, merchant = T.Finished(j)
+  if n == 0 or slots <= T.FreeSlots() then return nil end
+  if T.FitPlan(T.FitEntries(j, T.SelEntry(j))).all then return nil end
+  local what = n .. " finished item" .. (n == 1 and "" or "s")
+  if merchant then return "|cfff5cc55Bags are nearly full.|r Sell your " .. what .. " to a merchant." end
+  return "|cfff5cc55Bags are nearly full.|r Post your " .. what .. (ns.AH.IsOpen() and " here." or " on the auction house.")
+end
 -- at the mailbox or a merchant, when your bags can't hold everything: what to do, said on the box (top line)
 function T.BagNote(j)
   if not (j and (ns.Inventory.mailOpen or ns.Vendor.open)) then return nil end
@@ -1003,17 +1201,24 @@ function T.BagNote(j)
   for _, e in ipairs(entries) do if CanMakeN and CanMakeN(e) > 0 then canNow = true break end end
   if plan.total == 0 then
     if canNow then
-      return "|cffeb6161Your bags are full.|r Craft what you can with the mats already in your bags, post it on the auction house, then come back here for the rest."
+      return "|cffeb6161Your bags are full.|r Craft what you can with the mats you have."
     end
-    return "|cffeb6161Your bags are full — no room for even one craft's mats.|r Post, sell or bank some items to make room, then come back here."
+    return "|cffeb6161Your bags are full.|r Sell or bank some items to make room."
   end
-  return "|cfff5cc55Bags only have room for " .. plan.total .. " of " .. left .. " crafts.|r " .. (ns.Inventory.mailOpen and "Take" or "Buy")
-    .. " these, craft them and post them on the auction house — then come back here for the rest."
+  -- the action first; nothing to get here for those crafts = nothing to say
+  if ns.Inventory.mailOpen then
+    if not next((T.FitMailWant(j, only))) then return canNow and "Craft what you have first. Your bags can't hold more mats yet." or nil end
+  elseif not next((T.FitVendorWant(j, only))) then return nil end
+  return (ns.Inventory.mailOpen and "Take mats" or "Buy vendor mats") .. " for " .. plan.total .. (plan.total == 1 and " craft." or " crafts.")
+    .. " |cfff5cc55That's all your bags can hold.|r"
 end
--- "fits 18 crafts" / "fits all 24" / "bags full — post first"
+-- "fits 18 crafts" / "fits all 24" / "bags full — post first" (or make room, when there's nothing of yours to post)
+function T.FullPrint()
+  ns.Print(T.Finished(Job()) > 0 and "Bags full — post what you've made first." or "Bags full — make some room first.")
+end
 function T.FitText(plan)
   if not plan then return "" end
-  if plan.total == 0 then return "|cffeb6161bags full — post first|r" end
+  if plan.total == 0 then return "|cffeb6161bags full — " .. (T.Finished(Job()) > 0 and "post first" or "make room first") .. "|r" end
   return plan.all and ("fits all " .. plan.total) or ("fits " .. plan.total .. (plan.total == 1 and " craft" or " crafts"))
 end
 function T.BuyVendorFit(j, only)
@@ -1023,13 +1228,13 @@ function T.BuyVendorFit(j, only)
     if ns.Vendor.Buy(id, n) then got[#got + 1] = n .. " " .. K.ItemName(id) end
   end
   if #got > 0 then ns.Print("Bought " .. table.concat(got, ", ") .. " — " .. T.FitText(plan):gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "") .. ".")
-  elseif plan.total == 0 then ns.Print("Bags full — post what you've made first.") end
+  elseif plan.total == 0 then T.FullPrint() end
 end
 
 -- ---------------------------------------------------------------- frame
 -- where it starts (until you drag it): top right, just left of the minimap, where it's easy to see
 function T.DefaultPosition()
-  if not frame then return end
+  if not frame or frame.placed == "top" or ns.UI.Busy("trackerSpot", T.DefaultPosition) then return end
   frame:ClearAllPoints()
   -- placed by screen position, not anchored to the minimap: the tracker holds secure buttons, and a frame
   -- they're anchored to becomes protected (the minimap couldn't be moved or hidden in combat)
@@ -1045,7 +1250,7 @@ end
 -- it changed size (one recipe ↔ a batch, the batch window's width) it grew to the left and seemed to jump or snap
 -- to the right (Moe, 2026-12-14). save = remember this spot.
 function T.PinTopLeft(save)
-  if not frame or InCombatLockdown() then return end
+  if not frame or frame.placed == "top" or InCombatLockdown() then return end
   local l, t = frame:GetLeft(), frame:GetTop()
   if not (l and t) then return end
   frame:ClearAllPoints()
@@ -1076,7 +1281,7 @@ local function Build()
   frame:SetMovable(true)
   frame:EnableMouse(true)
   frame:RegisterForDrag("LeftButton")
-  frame:SetScript("OnDragStart", function(self) if not InCombatLockdown() then self:StartMoving() end end)
+  frame:SetScript("OnDragStart", function(self) if not InCombatLockdown() and self.placed ~= "top" then self:StartMoving() end end)
   frame:SetScript("OnDragStop", function(self)
     self:StopMovingOrSizing()
     T.PinTopLeft(true)
@@ -1102,8 +1307,11 @@ local function Build()
   -- the title only drags now: a click on it used to swap the box for the full window, which looked like the box
   -- closing on you mid-craft (Moe, 2026-12-12). The recipe's name on the right still opens the full window.
   title:SetScript("OnEnter", function(self)
-    GameTooltip:SetOwner(self, "ANCHOR_TOP")
-    GameTooltip:AddLine("Drag anywhere on the box to move it.", 1, 1, 1)
+    T.TipAt(self, "ANCHOR_TOP")
+    if frame.placed == "top" then
+      GameTooltip:AddLine(frame.title.text:GetText() or "Batch")
+      GameTooltip:AddLine(frame.profit:GetText() or "", 1, 1, 1, true)
+    else GameTooltip:AddLine("Drag anywhere on the box to move it.", 1, 1, 1) end
     GameTooltip:Show()
   end)
   title:SetScript("OnLeave", function() GameTooltip:Hide() end)
@@ -1113,7 +1321,7 @@ local function Build()
   close:SetScript("OnClick", T.Stop)
   close:SetScript("OnEnter", function(self)
     local j = Job()
-    GameTooltip:SetOwner(self, "ANCHOR_TOP")
+    T.TipAt(self, "ANCHOR_TOP")
     GameTooltip:AddLine((j and j.list and #j.list > 1) and "Stop — clears the whole batch" or "Stop tracking")
     GameTooltip:Show()
   end)
@@ -1123,13 +1331,26 @@ local function Build()
   mini:SetPoint("RIGHT", close, "LEFT", -4, 0)
   mini:SetScript("OnClick", function() T.Minimize() end)
   mini:SetScript("OnEnter", function(self)
-    GameTooltip:SetOwner(self, "ANCHOR_TOP")
+    T.TipAt(self, "ANCHOR_TOP")
     GameTooltip:AddLine("Minimize")
     GameTooltip:AddLine("Shrinks to a small bar at the top of the screen. Click the bar to open it again.", 1, 1, 1, true)
     GameTooltip:Show()
   end)
   mini:SetScript("OnLeave", function() GameTooltip:Hide() end)
   title:SetPoint("TOPRIGHT", -66, -8)
+  frame.close, frame.mini = close, mini
+  -- across the top of the screen, or a window you can drag
+  local sw = K.Button(frame, 78, 26, "", 12)
+  sw:SetPoint("RIGHT", mini, "LEFT", -4, 0)
+  sw:SetScript("OnClick", function() T.ToggleStrip() end)
+  sw:SetScript("OnEnter", function(self)
+    T.TipAt(self, "ANCHOR_BOTTOM")
+    if ns.db.strip == false then GameTooltip:AddLine("Put batches across the top of the screen")
+    else GameTooltip:AddLine("Make this a window you can drag") end
+    GameTooltip:Show()
+  end)
+  sw:SetScript("OnLeave", function() GameTooltip:Hide() end)
+  frame.stripSwitch = sw
 
   -- profit line + quantity
   frame.profit = K.Text(frame, 12, C.dim)
@@ -1176,25 +1397,6 @@ local function Build()
     rr.bar = rr:CreateTexture(nil, "OVERLAY"); rr.bar:SetColorTexture(0.89, 0.71, 0.29, 1)
     rr.bar:SetPoint("TOPLEFT"); rr.bar:SetPoint("BOTTOMLEFT"); rr.bar:SetWidth(3); rr.bar:Hide()
     rr.btn:SetPoint("LEFT"); rr.btn:SetPoint("RIGHT", rr.tm, "LEFT", -2, 0); rr.btn:SetHeight(26)
-    -- at the mailbox: take just THIS recipe's mats out of the mail
-    rr.take = K.Button(rr, 66, 22, "|cfff5cc55Take|r", 12)
-    rr.take:SetPoint("RIGHT", rr.minus, "LEFT", -30, 0)
-    rr.take:SetScript("OnClick", function() if rr.entry then T.TakeForRecipe(rr.entry) end end)
-    rr.take:SetScript("OnEnter", function(self)
-      GameTooltip:SetOwner(self, "ANCHOR_LEFT")
-      GameTooltip:AddLine("Take this recipe's mats")
-      GameTooltip:AddLine("Takes only what " .. (rr.entry and rr.entry.qty or 0) .. "× this recipe still needs out of the mail — the other recipes' mats stay there.", 1, 1, 1, true)
-      GameTooltip:Show()
-    end)
-    rr.take:SetScript("OnLeave", function() GameTooltip:Hide() end)
-    rr.take:Hide()
-    -- at a merchant: buy just THIS recipe's vendor mats (thread, salt, dye…), including what its made mats need
-    rr.vbuy = K.Button(rr, 66, 22, "|cff8cbfffBuy|r", 12)
-    rr.vbuy:SetPoint("RIGHT", rr.minus, "LEFT", -30, 0)
-    rr.vbuy:SetScript("OnClick", function() if rr.entry then T.BuyVendorForRecipe(rr.entry) end end)
-    rr.vbuy:SetScript("OnEnter", function(self) if rr.entry then T.RecipeVendorTip(self, rr.entry) end end)
-    rr.vbuy:SetScript("OnLeave", function() GameTooltip:Hide() end)
-    rr.vbuy:Hide()
     -- pause: leave this recipe for later (keeps its count; out of the order, the mats and Buy all until resumed)
     rr.pause = K.Button(rr, 22, 22, "II", 11)
     rr.pause:SetPoint("RIGHT", rr.minus, "LEFT", -4, 0)
@@ -1207,7 +1409,7 @@ local function Build()
     end)
     rr.pause:SetScript("OnEnter", function(self)
       local e = rr.entry
-      GameTooltip:SetOwner(self, "ANCHOR_TOP")
+      T.TipAt(self, "ANCHOR_TOP")
       if e and e.paused then
         GameTooltip:AddLine("Resume")
         GameTooltip:AddLine("Puts it back in the order — its mats count again.", 1, 1, 1, true)
@@ -1241,7 +1443,7 @@ local function Build()
       if not e then return end
       T.HighlightMats(e.spellID)
       local row = ns.Engine.Row(e.line, e.spellID, ns.Professions.Skill(e.line) or 0)
-      GameTooltip:SetOwner(self, "ANCHOR_LEFT")
+      T.TipAt(self, "ANCHOR_LEFT")
       GameTooltip:AddLine(ns.Engine.RecipeName(row) or "?")
       if e.qty > 0 then
         GameTooltip:AddLine(e.qty .. " to make" .. ((e.made or 0) > 0 and (" · " .. e.made .. " made") or ""), 1, 1, 1)
@@ -1263,6 +1465,7 @@ local function Build()
         local good = row.profit >= 0
         GameTooltip:AddDoubleLine("Profit each craft", K.SignedMoney(row.profit), 1, 1, 1, good and 0.4 or 0.92, good and 0.82 or 0.38, good and 0.48 or 0.38)
         if e.qty > 1 then GameTooltip:AddDoubleLine("× " .. e.qty, K.SignedMoney(row.profit * e.qty), 0.8, 0.8, 0.8, 0.8, 0.8, 0.8) end
+        if e.qty > 0 then ns.Tooltip.CraftOrSell(GameTooltip, row) end
         if not good then GameTooltip:AddLine("Loses money at these prices — × takes it out of the batch.", 0.92, 0.38, 0.38, true) end
       end
       -- on the AH now (yours + everyone's on the last scan), and how it has sold for you (Journalator)
@@ -1274,12 +1477,12 @@ local function Build()
         GameTooltip:AddDoubleLine("Yours listed", (okS and st and st.listed or 0) .. "", 1, 1, 1, 1, 1, 1)
         GameTooltip:AddDoubleLine("Listed by everyone (last scan)", info and info.listed and (info.listed .. "") or "—", 1, 1, 1, 1, 1, 1)
         local sale = ns.Sales.Get(row.itemID)
+        for _, l in ipairs(ns.Sales.FateLines(ns.Sales.Fate(row.itemID, sale), sale)) do GameTooltip:AddDoubleLine(l[1], l[2], 1, 1, 1, 1, 1, 1) end
         if sale then
-          local pct = math.floor((sale.rate or 0) * 100 + 0.5)
-          local rc = (sale.rate or 0) >= 0.5 and { 0.4, 0.82, 0.48 } or ((sale.rate or 0) >= 0.25 and { 0.96, 0.8, 0.33 } or { 0.92, 0.38, 0.38 })
-          GameTooltip:AddDoubleLine("Sell rate", pct .. "%  (sold " .. ns.ShortNum(sale.sold) .. " of " .. ns.ShortNum(sale.sold + sale.failed) .. " posts)", 1, 1, 1, rc[1], rc[2], rc[3])
-          if sale.soldValue then
-            GameTooltip:AddDoubleLine("Made so far", K.Money(sale.soldValue) .. "  (" .. sale.soldCount .. " sold)", 1, 1, 1, 0.4, 0.82, 0.48)
+          local earned, count = ns.Tooltip.Earned(row)
+          if earned then
+            local ec = earned >= 0 and { 0.4, 0.82, 0.48 } or { 0.92, 0.38, 0.38 }
+            GameTooltip:AddDoubleLine("Earned so far (after mats)", K.SignedMoney(earned) .. "  (" .. count .. " sold)", 1, 1, 1, ec[1], ec[2], ec[3])
           end
           if sale.mean then GameTooltip:AddDoubleLine("Average sale", K.Money(sale.mean), 1, 1, 1, 1, 1, 1) end
         else
@@ -1294,7 +1497,7 @@ local function Build()
       if row.itemID and not row.noItem then T.ShowItemTip(row.itemID) end
     end)
     rr.btn:SetScript("OnLeave", function() GameTooltip:Hide(); T.HideItemTip(); T.HighlightMats(nil) end)
-    rr.del:SetScript("OnEnter", function(self) GameTooltip:SetOwner(self, "ANCHOR_TOP"); GameTooltip:AddLine("Take it out of the batch"); GameTooltip:Show() end)
+    rr.del:SetScript("OnEnter", function(self) T.TipAt(self, "ANCHOR_TOP"); GameTooltip:AddLine("Take it out of the batch"); GameTooltip:Show() end)
     rr.del:SetScript("OnLeave", function() GameTooltip:Hide() end)
     rr:Hide()
     frame.recs[i] = rr
@@ -1311,7 +1514,7 @@ local function Build()
   all.text:SetPoint("LEFT", 4, 0); all.text:SetPoint("RIGHT", -4, 0)
   all:SetScript("OnClick", function() T.Select(nil) end)
   all:SetScript("OnEnter", function(self)
-    GameTooltip:SetOwner(self, "ANCHOR_LEFT")
+    T.TipAt(self, "ANCHOR_LEFT")
     GameTooltip:AddLine("Whole batch")
     GameTooltip:AddLine("Every mat of the batch, added up — Buy next at the top buys for the whole batch.", 1, 1, 1, true)
     GameTooltip:Show()
@@ -1333,7 +1536,7 @@ local function Build()
   end)
   rh.name:SetScript("OnEnter", function(self)
     if not T.SelEntry(Job()) then return end
-    GameTooltip:SetOwner(self, "ANCHOR_TOP"); GameTooltip:AddLine("Click to open its recipe in the full window"); GameTooltip:Show()
+    T.TipAt(self, "ANCHOR_TOP"); GameTooltip:AddLine("Click to open its recipe in the full window"); GameTooltip:Show()
   end)
   rh.name:SetScript("OnLeave", function() GameTooltip:Hide() end)
   rh.pause = K.Button(rh, 26, 22, "II", 11)
@@ -1347,7 +1550,7 @@ local function Build()
   end)
   rh.pause:SetScript("OnEnter", function(self)
     local e = T.SelEntry(Job())
-    GameTooltip:SetOwner(self, "ANCHOR_TOP")
+    T.TipAt(self, "ANCHOR_TOP")
     if e and e.paused then
       GameTooltip:AddLine("Resume"); GameTooltip:AddLine("Puts it back in the order — its mats count again.", 1, 1, 1, true)
     else
@@ -1364,16 +1567,20 @@ local function Build()
   rh:Hide()
   frame.rhead = rh
   BuildNeeds()
+  -- these only show information: grabbing the box by them moves it too
+  DragAnywhere(rh.name)
+  for _, ic in ipairs(frame.needIcons) do DragAnywhere(ic) end
+  for _, l in ipairs(frame.needBox.lines) do DragAnywhere(l) end
   -- the main Buy button, beside Craft: the next mat of what's shown (the picked recipe, or the whole batch)
   local rb = K.Button(frame, 380, 32, "Buy next", 13)
   rb.label:ClearAllPoints(); rb.label:SetPoint("LEFT", 8, 0); rb.label:SetPoint("RIGHT", -8, 0); rb.label:SetWordWrap(false)
   rb:SetTint(C.accent)
   rb:SetScript("OnClick", function(_, mouse) T.BuyAllShown(mouse) end)
   rb:SetScript("OnEnter", function(self)
-    GameTooltip:SetOwner(self, "ANCHOR_TOP")
+    T.TipAt(self, "ANCHOR_TOP")
     GameTooltip:AddLine(T.sel and "Buy next — this recipe's mats" or "Buy next — the whole batch's mats")
     GameTooltip:AddLine("At the AH: buys the lit-up mat (once for the price, once more for OK), then moves on to the next. Click another mat in the list to buy that one instead, or use its own Buy button.", 1, 1, 1, true)
-    GameTooltip:AddLine("At a merchant: every vendor mat here. At the mailbox: takes them out.", 1, 1, 1, true)
+    GameTooltip:AddLine("At a merchant: every vendor mat here. At the mailbox or your bank: takes them out.", 1, 1, 1, true)
     GameTooltip:AddLine("Right-click cancels a pending purchase. You can give this a key: Options > Key Bindings > Moe Money Crafts.", 0.6, 0.6, 0.6, true)
     GameTooltip:Show()
   end)
@@ -1410,6 +1617,7 @@ local function Build()
     mk:SetAttribute("useOnKeyDown", false)
     mk:SetScript("PostClick", function(self, _, down)
       if down then return end
+      if self:GetAttribute("type") == "spell" then T.bookAt = GetTime() end
       local m = r.mat
       if not (m and m.makeSpell) then return end
       if not m.make then
@@ -1425,7 +1633,7 @@ local function Build()
     mk:SetScript("OnEnter", function(self)
       local m = r.mat
       if not m then return end
-      GameTooltip:SetOwner(self, "ANCHOR_LEFT")
+      T.TipAt(self, "ANCHOR_LEFT")
       GameTooltip:AddLine("Make " .. (self.count or 1) .. "× " .. (ns.Engine.RecipeName({ spellID = m.makeSpell }) or K.ItemName(m.itemID)))
       if not m.make then GameTooltip:AddLine("Click to make it instead of buying — its mats will show under it.", 1, 1, 1, true)
       elseif self.mode == "cd" then GameTooltip:AddLine("On cooldown for " .. T.CDText(m.cd) .. " — the box goes on with the rest and tells you when it's ready. Buying it is the way around the wait.", 1, 0.8, 0.33, true)
@@ -1441,14 +1649,14 @@ local function Build()
     if r.buy.SetMotionScriptsWhileDisabled then r.buy:SetMotionScriptsWhileDisabled(true) end
     r.buy:SetScript("OnClick", function(_, mouse)
       local g = rawget(r, "group")
-      if g then T.BuyVendorGroup(g) else T.BuyClicked(r.mat, mouse) end
+      if g then T.BuyVendorGroup() else T.BuyClicked(r.mat, mouse) end
     end)
     r.buy:HookScript("OnEnter", function(self)
       local g = rawget(r, "group")
       if g then return T.VendorGroupTip(self, g) end
       local m = r.mat
       if not m then return end
-      GameTooltip:SetOwner(self, "ANCHOR_LEFT")
+      T.TipAt(self, "ANCHOR_LEFT")
       GameTooltip:AddLine(K.ItemName(m.itemID))
       if m.usedElsewhere then
         GameTooltip:AddLine("You have " .. m.usedElsewhere .. " more, but another line of this box already uses them — these " .. m.need .. " are on top of that.", 0.96, 0.8, 0.33, true)
@@ -1487,7 +1695,7 @@ local function Build()
     r.link:SetScript("OnEnter", function(self)
       local rg = rawget(r, "readyg")
       if rg then
-        GameTooltip:SetOwner(self, "ANCHOR_LEFT")
+        T.TipAt(self, "ANCHOR_LEFT")
         GameTooltip:AddLine("Mats you have")
         for _, x in ipairs(rg) do GameTooltip:AddDoubleLine(K.ItemName(x.itemID), x.bags .. " / " .. x.need, 1, 1, 1, 0.4, 0.82, 0.48) end
         GameTooltip:Show()
@@ -1496,7 +1704,7 @@ local function Build()
       local m = rawget(r, "mat")
       local uses = m and T.MatUses(m.itemID)
       if not (uses and #uses > 0) then return end
-      GameTooltip:SetOwner(self, "ANCHOR_LEFT")
+      T.TipAt(self, "ANCHOR_LEFT")
       GameTooltip:AddLine(K.ItemName(m.itemID))
       GameTooltip:AddLine("For:", 0.89, 0.71, 0.29)
       for _, u in ipairs(uses) do GameTooltip:AddDoubleLine("  " .. u.name, u.n, 1, 1, 1, 1, 1, 1) end
@@ -1519,6 +1727,23 @@ local function Build()
   frame.cost:SetWordWrap(true)
   frame.status = K.Text(frame, 12, C.dim)
   frame.status:SetWordWrap(true)
+  -- the batch window's one-line mat summary: hover it for the names
+  local sh = CreateFrame("Button", nil, frame)
+  sh:SetScript("OnEnter", function(self) T.MatSummaryTip(self) end)
+  sh:SetScript("OnLeave", function() GameTooltip:Hide() end)
+  DragAnywhere(sh)
+  sh:Hide()
+  frame.statusHover = sh
+  -- mats you bought for this batch and don't need any more (T.LeftOver)
+  local lr = CreateFrame("Button", nil, frame)
+  lr.text = K.Text(lr, 12, { 0.96, 0.8, 0.33 })
+  lr.text:SetPoint("LEFT", 2, 0); lr.text:SetPoint("RIGHT", -2, 0)
+  lr.text:SetWordWrap(false)
+  lr:SetScript("OnEnter", function(self) T.LeftOverTip(self) end)
+  lr:SetScript("OnLeave", function() GameTooltip:Hide() end)
+  DragAnywhere(lr)
+  lr:Hide()
+  frame.leftRow = lr
   -- the batch window's step line: the order of things, and what to do now
   local sb = CreateFrame("Frame", nil, frame, "BackdropTemplate")
   sb:SetPoint("TOPLEFT", 10, -64); sb:SetPoint("TOPRIGHT", -10, -64); sb:SetHeight(52)
@@ -1528,6 +1753,16 @@ local function Build()
   sb.text = K.Text(sb, 15, C.text)
   sb.text:SetWordWrap(true)
   sb.text:SetPoint("TOPLEFT", 10, -27); sb.text:SetPoint("TOPRIGHT", -10, -27)
+  -- (across the top it holds two lines: hover it for all of it)
+  sb:SetScript("OnEnter", function(self)
+    if frame.placed ~= "top" then return end
+    T.TipAt(self, "ANCHOR_BOTTOM")
+    GameTooltip:AddLine(self.strip:GetText() or "")
+    GameTooltip:AddLine(self.text:GetText() or "", 1, 1, 1, true)
+    GameTooltip:Show()
+  end)
+  sb:SetScript("OnLeave", function() GameTooltip:Hide() end)
+  sb:EnableMouse(false)
   sb:Hide()
   frame.stepBox = sb
 
@@ -1542,6 +1777,7 @@ local function Build()
   b:SetAttribute("useOnKeyDown", false)
   b:SetScript("PostClick", function(self, _, down)
     if down then return end
+    if self.mode == "open" then T.bookAt = GetTime() end
     if ns.Enchant and ns.Enchant.WasYesPress(self) then return end -- that press said Yes to "replace?"
     if self.mode == "enchant" then -- one enchant onto your chosen item (or pick the item first)
       local j = Job()
@@ -1652,7 +1888,7 @@ local function BatchRow(j)
   local row = { mats = {}, value = 0, depositLoss = 0, yield = 1 }
   for _, e in ipairs(j.list) do
     if e.qty > 0 and not Waiting(e) then
-      local r = ns.Engine.Row(e.line, e.spellID, ns.Professions.Skill(e.line) or 0)
+      local r = T.RowOf(e.line, e.spellID)
       row.value = row.value + (r.value or 0) * e.qty
       row.depositLoss = row.depositLoss + (r.depositLoss or 0) * (r.yield or 1) * e.qty
       -- station recipes in the batch share racks: their rack time adds up (Plan works out how many racks)
@@ -1713,14 +1949,266 @@ function T.BlockedBy(e)
   end
 end
 
+-- what one mat still costs to buy: counted?, cost, not enough listed. A part you're making isn't bought (its own mats are).
+local function BuyLeft(j, m)
+  if not (m.short > 0 and not m.make and not (m.fromBank > 0 and ns.Inventory.bankOpen)) then return false end
+  local est = not m.vendor and EstUnit(j, m) or nil
+  local now = m.buyCost or (est and est * m.short)
+  -- not enough listed right now: the rest is priced at the estimate and the total says so
+  local few = m.live and not m.estLive and (m.available or 0) < m.short
+  if few then now = (m.buyCost or 0) + (est or 0) * (m.short - (m.available or 0)) end
+  return true, now, few
+end
+-- a part you make: its own mats, planned for what's still short
+local function PartPlan(m, inv)
+  local data = ns.RecipeData[m.makeSpell]
+  local yield = data and data.output and data.output.quantity or 1
+  local sub = T.RowOf(data.skillLine, m.makeSpell)
+  local crafts = math.max(1, math.ceil(m.short / yield))
+  return ns.Engine.Plan(sub, crafts, ns.AH.ladders, inv), crafts
+end
+local function OpensPart(m, depth)
+  return depth < 2 and m.makeSpell and m.make and m.short > 0 and not (m.fromBank > 0 and ns.Inventory.bankOpen)
+end
+-- what a plan still costs to buy, counted like the mat rows (for the whole batch while one recipe is picked);
+-- inv = the inventory it was planned with. Returns the cost, and whether something has no price
+function T.ToBuy(j, plan, inv, depth)
+  depth = depth or 0
+  local total, unpriced = 0, false
+  for _, m in ipairs(plan.mats or {}) do
+    local counts, now = BuyLeft(j, m)
+    if counts then
+      if now then total = total + now else unpriced = true end
+    end
+    if OpensPart(m, depth) then
+      local t, u = T.ToBuy(j, (PartPlan(m, inv)), inv, depth + 1)
+      total, unpriced = total + t, unpriced or u
+    end
+  end
+  return total, unpriced
+end
 -- what a plan's mats cost: all of them at today's prices (what you own counted at its worth), and what's still
--- to buy (or make) — "mats 32g 10c · 8g 20s to buy"
-function T.MatsText(plan)
+-- to buy, the same number as under the mats: "mats 32g 10c · 8g 20s to buy"
+function T.MatsText(plan, toBuy, unpriced)
   if not (plan and plan.cost) then return "" end
-  local toBuy = 0
-  for _, m in ipairs(plan.mats or {}) do if (m.short or 0) > 0 then toBuy = toBuy + (m.buyCost or 0) end end
-  return "mats " .. ns.FormatMoney(plan.cost, true) .. (plan.unpriced and "+" or "")
-    .. (toBuy > 0 and (" · |cffffffff" .. ns.FormatMoney(toBuy, true) .. " to buy|r") or " · |cff66d17aall in hand|r")
+  local left
+  if toBuy > 0 then left = "|cffffffff" .. ns.FormatMoney(toBuy, true) .. (unpriced and " + unpriced" or "") .. " to buy|r"
+  elseif unpriced then left = "|cffffffffunpriced mats to buy|r"
+  else left = "|cff66d17aall in hand|r" end
+  return "mats " .. ns.FormatMoney(plan.cost, true) .. (plan.unpriced and "+" or "") .. " · " .. left
+end
+
+-- the mats in one line: "8 mats collected · 14 in mailbox · 2 in bank · 2 from vendor · 5 to make".
+-- T.matGroups = { [kind] = { list = { itemID… }, n = { [itemID] = count } } }, one count per different mat
+local TICK = "|TInterface\\RaidFrame\\ReadyCheck-Ready:14|t "
+local MATKINDS = {
+  { "ready", "66d17a", "collected", "Collected" }, { "mail", "f5cc55", "in mailbox", "In your mailbox" },
+  { "bank", "8cbfff", "in bank", "In your bank" }, { "ah", "ffffff", "from the AH", "From the auction house" },
+  { "vendor", "8cbfff", "from vendor", "From a vendor" }, { "make", "ffffff", "to make", "To make" } }
+local function AddGroup(groups, kind, itemID, n)
+  local g = groups[kind]
+  if not g then g = { list = {}, n = {} }; groups[kind] = g end
+  if not g.n[itemID] then g.list[#g.list + 1] = itemID end
+  g.n[itemID] = (g.n[itemID] or 0) + n
+end
+function T.MatSummary(groups)
+  -- collected = nothing of it is still on the way anywhere else in the list
+  local r = groups.ready
+  if r then
+    for i = #r.list, 1, -1 do
+      for kind, g in pairs(groups) do
+        if kind ~= "ready" and g.n[r.list[i]] then table.remove(r.list, i) break end
+      end
+    end
+  end
+  local out, open = {}, false
+  for _, k in ipairs(MATKINDS) do
+    local c = groups[k[1]] and #groups[k[1]].list or 0
+    if c > 0 then
+      if k[1] ~= "ready" then open = true end
+      out[#out + 1] = (k[1] == "ready" and TICK or "") .. "|cff" .. k[2] .. c .. (k[1] == "ready" and (c == 1 and " mat " or " mats ") or " ") .. k[3] .. "|r"
+    end
+  end
+  if not open then return TICK .. "|cff66d17aAll mats collected|r" end
+  return table.concat(out, "  |cff6a6d74·|r  ")
+end
+function T.MatSummaryTip(owner)
+  local groups = T.matGroups
+  if not (groups and next(groups)) then return end
+  T.TipAt(owner, "ANCHOR_BOTTOM")
+  GameTooltip:AddLine("Mats")
+  for _, k in ipairs(MATKINDS) do
+    local g = groups[k[1]]
+    if g and #g.list > 0 then
+      local names = {}
+      for _, id in ipairs(g.list) do names[#names + 1] = g.n[id] .. " " .. K.ItemName(id) end
+      GameTooltip:AddLine("|cff" .. k[2] .. k[4] .. ":|r " .. table.concat(names, ", "), 1, 1, 1, true)
+    end
+  end
+  GameTooltip:Show()
+end
+
+-- ---------------------------------------------------------------- bought, but not needed any more
+-- j.bought[itemID] = { qty, paid, had }: mats bought while this batch runs and not crafted with yet, what they cost, and
+-- how many you already had (those are used first). Only mats the batch uses count. When a count goes down, a recipe
+-- comes out or the batch is finished, what's too many is one yellow line in the batch window. It only informs.
+local function UsesMat(spellID, itemID, depth)
+  local d = ns.RecipeData[spellID]
+  for _, r in ipairs(d and d.reagents or {}) do
+    if r.itemID == itemID then return true end
+    local _, _, makeSpell = ns.Engine.MatOptions(r.itemID)
+    if makeSpell and depth < 3 and UsesMat(makeSpell, itemID, depth + 1) then return true end
+  end
+  return false
+end
+function T.Bought(itemID, qty, paid, before)
+  local j = Job()
+  if not (j and j.list and qty and qty > 0) then return end
+  local uses = false
+  for _, e in ipairs(j.list) do if UsesMat(e.spellID, itemID, 1) then uses = true break end end
+  if not uses then return end
+  j.bought = j.bought or {}
+  local b = j.bought[itemID] or { qty = 0, paid = 0, had = before or 0 }
+  b.qty, b.paid = b.qty + qty, b.paid + (paid or 0)
+  j.bought[itemID] = b
+end
+-- one craft: its mats are used up, the ones you had before first
+local function UseBought(j, spellID)
+  local d = ns.RecipeData[spellID]
+  for _, r in ipairs(j.bought and d and d.reagents or {}) do
+    local b = j.bought[r.itemID]
+    if b then
+      local own = math.min(b.had, r.quantity)
+      b.had = b.had - own
+      local n = math.min(b.qty, r.quantity - own)
+      b.paid, b.qty = b.paid * (1 - n / b.qty), b.qty - n
+      if b.qty <= 0 then j.bought[r.itemID] = nil end
+    end
+  end
+end
+-- what every recipe still in the batch needs (paused and on cooldown too), and the mats of parts still to be made
+local function StillNeeds(j)
+  local need, made = {}, {}
+  for _, e in ipairs(j.list) do
+    local out = e.qty > 0 and ns.RecipeData[e.spellID] and ns.RecipeData[e.spellID].output
+    if out and out.itemID then made[out.itemID] = (made[out.itemID] or 0) + e.qty * (out.quantity or 1) end
+  end
+  local function Need(itemID, n, depth)
+    local spare = math.max(0, ns.Inventory.Owned(itemID) + (made[itemID] or 0) - (need[itemID] or 0))
+    need[itemID] = (need[itemID] or 0) + n
+    local short = n - spare
+    if short <= 0 or depth >= 3 then return end
+    local _, _, makeSpell = ns.Engine.MatOptions(itemID)
+    local d = makeSpell and ns.RecipeData[makeSpell]
+    if not d then return end
+    local crafts = math.ceil(short / (d.output and d.output.quantity or 1))
+    for _, r in ipairs(d.reagents or {}) do Need(r.itemID, r.quantity * crafts, depth + 1) end
+  end
+  for _, e in ipairs(j.list) do
+    if e.qty > 0 then
+      for _, r in ipairs(ns.RecipeData[e.spellID] and ns.RecipeData[e.spellID].reagents or {}) do Need(r.itemID, r.quantity * e.qty, 1) end
+    end
+  end
+  return need
+end
+-- { { itemID, n, paid }… } the dearest first, what they cost together, and what's still needed; nil when nothing's left over
+function T.LeftOver(j)
+  if not (j and j.list and j.bought and next(j.bought)) then return nil end
+  local need = StillNeeds(j)
+  local list, paid = {}, 0
+  for itemID, b in pairs(j.bought) do
+    local n = math.min(b.qty, ns.Inventory.Owned(itemID) - (need[itemID] or 0))
+    if n > 0 then
+      local p = b.paid * n / b.qty
+      list[#list + 1] = { itemID = itemID, n = n, paid = p }
+      paid = paid + p
+    end
+  end
+  if #list == 0 then return nil end
+  table.sort(list, function(a, b) if a.paid ~= b.paid then return a.paid > b.paid end return a.itemID < b.itemID end)
+  return list, paid, need
+end
+-- mail being taken out counts in your bags and in the mailbox for a moment: more left over than a moment ago only
+-- counts once it has stayed that way for a second
+local leftNow, leftNew
+local function LeftOverSettled(j)
+  local list, paid, need = T.LeftOver(j)
+  local ids, more = {}, false
+  for _, x in ipairs(list or {}) do
+    ids[#ids + 1] = x.itemID .. ":" .. x.n
+    if not (leftNow and leftNow.j == j and (leftNow.n[x.itemID] or 0) >= x.n) then more = true end
+  end
+  local key = table.concat(ids, ",")
+  if more then
+    if not (leftNew and leftNew.j == j and leftNew.key == key) then
+      leftNew = { j = j, key = key, at = GetTime() }
+      C_Timer.After(1.1, function() if frame and frame:IsShown() then T.Refresh() end end)
+    end
+    if GetTime() - leftNew.at < 1 then return nil end
+  end
+  leftNew, leftNow = nil, { j = j, n = {} }
+  for _, x in ipairs(list or {}) do leftNow.n[x.itemID] = x.n end
+  return list, paid, need
+end
+-- the recipe the left-over mats could make most of: how many, its entry, and whether it was taken out of the batch
+local function LeftOverMakes(j, list, need)
+  local left, best = {}, nil
+  for _, x in ipairs(list) do left[x.itemID] = x end
+  local function Try(e, gone)
+    local n, worth = nil, 0
+    for _, r in ipairs(ns.RecipeData[e.spellID] and ns.RecipeData[e.spellID].reagents or {}) do
+      local k = math.floor((ns.Inventory.Owned(r.itemID) - (need[r.itemID] or 0)) / r.quantity)
+      n = math.max(0, math.min(n or k, k))
+      local x = left[r.itemID]
+      if x then worth = worth + x.paid / x.n * r.quantity end
+    end
+    if n and n > 0 and worth > 0 and (not best or n * worth > best.worth) then best = { n = n, e = e, gone = gone, worth = n * worth } end
+  end
+  for _, e in ipairs(j.list) do Try(e, false) end
+  for _, e in ipairs(j.out or {}) do if not T.InBatch(e.spellID) then Try(e, true) end end
+  return best
+end
+function T.LeftOverTip(owner)
+  local s = T.left
+  if not s then return end
+  T.TipAt(owner, "ANCHOR_TOP")
+  GameTooltip:AddLine("Bought, but not needed now")
+  for _, x in ipairs(s.list) do GameTooltip:AddDoubleLine(x.n .. " " .. K.ItemName(x.itemID), ns.FormatMoney(x.paid, true), 1, 1, 1, 1, 1, 1) end
+  local m = LeftOverMakes(s.j, s.list, s.need)
+  if m then
+    local name = ns.Engine.RecipeName(ns.Engine.Row(m.e.line, m.e.spellID, 0)) or "?"
+    GameTooltip:AddLine("Enough for " .. m.n .. (m.gone and " " or " more ") .. name, 0.4, 0.82, 0.48, true)
+    GameTooltip:AddLine(m.gone and "Put it back in the batch to use them up." or "Raise the count to use them up.", 0.6, 0.62, 0.65, true)
+  end
+  GameTooltip:Show()
+end
+-- the same for the chat when the batch is done: the three that cost most, then how many more (nil = nothing left over)
+function T.LeftOverText(j)
+  local list, paid = T.LeftOver(j)
+  if not list then return nil end
+  local names = {}
+  for i = 1, math.min(3, #list) do names[i] = list[i].n .. " " .. K.ItemName(list[i].itemID) end
+  return "Left over: " .. table.concat(names, ", ") .. (#list > 3 and " +" .. (#list - 3) .. " more" or "") .. "  ·  you paid " .. ns.FormatMoney(paid, true)
+end
+-- fill in the line; false when there's nothing left over
+local function FillLeftOver(j)
+  local list, paid, need = LeftOverSettled(j)
+  T.left = list and { j = j, list = list, paid = paid, need = need } or nil
+  frame.leftRow:SetShown(list ~= nil)
+  return list ~= nil
+end
+-- put the line where it goes; too long for the room there: "3 mats" instead of their names (hover it for them)
+local function PlaceLeftOver(x, y, w)
+  local s, r = T.left, frame.leftRow
+  if not s then return end
+  local names = {}
+  for _, m in ipairs(s.list) do names[#names + 1] = m.n .. " " .. K.ItemName(m.itemID) end
+  local tail = "  ·  you paid " .. ns.FormatMoney(s.paid, true)
+  r:ClearAllPoints(); r:SetPoint("TOPLEFT", x, y); r:SetSize(w, 18)
+  r.text:SetText("Left over: " .. table.concat(names, ", ") .. tail)
+  if ((r.text.GetUnboundedStringWidth and r.text:GetUnboundedStringWidth()) or r.text:GetStringWidth() or 0) > w - 4 then
+    r.text:SetText("Left over: " .. #names .. (#names == 1 and " mat" or " mats") .. tail)
+  end
 end
 
 -- the recipe picked on the left (and where it is in the list), or nil for All recipes
@@ -1740,7 +2228,7 @@ function T.Select(spellID)
   end
   T.Refresh()
 end
--- the main Buy button beside Craft: what it does right now (AH / merchant / mailbox) for the mats shown
+-- the main Buy button beside Craft: what it does right now (AH / merchant / mailbox / bank) for the mats shown
 local function ShownMats()
   local out = {}
   for _, it in ipairs(T.shownItems or {}) do
@@ -1748,6 +2236,59 @@ local function ShownMats()
     for _, vm in ipairs(it.vendorGroup or {}) do out[#out + 1] = vm end
   end
   return out
+end
+-- what the bank should hand over: the mats shown that are in it, in list order, as many as your free slots hold (1 kept
+-- spare; reagents use the reagent bag first). Returns { { id, n }… }, how many different mats, how many fit whole
+function T.FitBankWant()
+  local ids, count = {}, {}
+  for _, m in ipairs(ShownMats()) do
+    if (m.fromBank or 0) > 0 then
+      if not count[m.itemID] then ids[#ids + 1] = m.itemID end
+      count[m.itemID] = (count[m.itemID] or 0) + m.fromBank
+    end
+  end
+  local free, rFree = math.max(0, T.FreeSlots() - T.KEEP_FREE), (T.ReagentBag())
+  local want, whole = {}, 0
+  for _, id in ipairs(ids) do
+    local n, have = count[id], ns.GetItemCount(id) or 0
+    local st = math.max(1, Stack(id))
+    local r = T.IsReagent(id) and rFree or 0
+    local take = math.min(n, math.ceil(have / st) * st - have + (r + free) * st)
+    if take > 0 then
+      local slots = SlotsFor(id, have, take)
+      local inR = math.min(slots, r)
+      rFree, free = rFree - inR, free - (slots - inR)
+      want[#want + 1] = { id = id, n = take }
+      if take == n then whole = whole + 1 end
+    end
+  end
+  return want, #ids, whole
+end
+-- one mat at a time: the bags need a moment to settle before the next one
+local bankTaking = false
+function T.TakeFromBank()
+  if bankTaking then return end
+  local want, total = T.FitBankWant()
+  if #want == 0 then
+    if total > 0 then ns.Print("Bags full — make some room first.") end
+    return
+  end
+  bankTaking = true
+  local i, got = 0, {}
+  local function nextOne()
+    i = i + 1
+    local w = want[i]
+    if not (w and ns.Inventory.bankOpen) then
+      bankTaking = false
+      if #got > 0 then ns.Print("Took " .. table.concat(got, ", ") .. " from the bank.") end
+      T.Refresh()
+      return
+    end
+    local n = ns.Inventory.TakeFromBank(w.id, w.n)
+    if n > 0 then got[#got + 1] = n .. " " .. K.ItemName(w.id) end
+    C_Timer.After(0.4, nextOne)
+  end
+  nextOne()
 end
 -- the mat it buys next at the AH: the one you clicked in the list, else the first one still to buy
 -- (one with nothing listed is passed over)
@@ -1777,7 +2318,7 @@ local function ShowNext(set, itemID)
     local m, g = rawget(r, "mat"), rawget(r, "group")
     local on = false
     if set and r:IsShown() then
-      if m and set[m.itemID] and (m.short > 0 or (m.fromMail or 0) > 0) then on = true end
+      if m and set[m.itemID] and (m.short > 0 or (m.fromMail or 0) > 0 or ((m.fromBank or 0) > 0 and ns.Inventory.bankOpen)) then on = true end
       for _, vm in ipairs(g or {}) do if set[vm.itemID] and vm.short > 0 then on = true end end
     end
     r.nextbg:SetShown(on); r.nextbar:SetShown(on)
@@ -1792,9 +2333,11 @@ local function ScrollToNext()
   lastNext = T.nextItem
   if not (T.nextItem and T.nextRow) then return end
   local sf = frame.rscroll
-  local top, h, cur = (T.nextRow - 1) * 32, sf:GetHeight() or 0, sf:GetVerticalScroll() or 0
+  local line = frame.placed == "top" and (T.nextRow - 1) % (T.topPer or 1) or T.nextRow - 1 -- (side by side across the top)
+  local top, h, cur = line * 32, sf:GetHeight() or 0, sf:GetVerticalScroll() or 0
   if h > 0 and (top < cur or top + 32 > cur + h) then sf:SetVerticalScroll(top < cur and top or top + 32 - h); sf.Update() end
 end
+T.ScrollToNext = ScrollToNext
 function T.BuyAllLabel()
   local b = frame.rbuy
   b.action = nil
@@ -1804,13 +2347,23 @@ function T.BuyAllLabel()
     return
   end
   local mats = ShownMats()
-  local vend = false
-  for _, m in ipairs(mats) do if m.vendor and m.short > 0 and m.atMerchant then vend = true end end
+  local vend, bank = false, false
+  for _, m in ipairs(mats) do
+    if m.vendor and m.short > 0 and m.atMerchant then vend = true end
+    if (m.fromBank or 0) > 0 and ns.Inventory.bankOpen then bank = true end
+  end
   if ns.Inventory.mailOpen and next(T.mailWant or {}) then
     local j = Job()
     local want, plan = T.FitMailWant(j, T.SelEntry(j))
     ShowNext(want)
     b:SetLabel("|cfff5cc55Take from mail|r  |cff9a9da4(" .. T.FitText(plan) .. "|cff9a9da4)|r"); b.action = "mail"
+  elseif bank then
+    local want, total, whole = T.FitBankWant()
+    local set = {}
+    for _, w in ipairs(want) do set[w.id] = true end
+    ShowNext(set)
+    b:SetLabel("|cff8cbfffTake from bank|r  |cff9a9da4(" .. (#want == 0 and "|cffeb6161bags full — make room first|r"
+      or whole == total and (total .. (total == 1 and " mat" or " mats")) or ("room for " .. whole .. " of " .. total .. " mats")) .. "|cff9a9da4)|r"); b.action = "bank"
   elseif ns.Vendor.open and vend then
     local j = Job()
     local want, plan = T.FitVendorWant(j, T.SelEntry(j))
@@ -1841,7 +2394,7 @@ function T.BuyAllLabel()
     end
   else
     ShowNext(nil)
-    b:Hide() -- (away from the AH, a merchant and the mailbox there's nothing it could do)
+    b:Hide() -- (away from the AH, a merchant, the mailbox and the bank there's nothing it could do)
     return
   end
   b:Show()
@@ -1866,6 +2419,7 @@ function T.BuyAllShown(mouse)
     end
     T.Refresh()
   elseif a == "mail" then T.TakeFromMail()
+  elseif a == "bank" then T.TakeFromBank()
   elseif a == "vendor" then
     local j = Job()
     T.BuyVendorFit(j, T.SelEntry(j))
@@ -1888,7 +2442,7 @@ end
 -- what to do with what you made (only worth a merchant's price: sell it there)
 function T.DoneText(j)
   for _, e in ipairs(j.list) do
-    local r = ns.Engine.Row(e.line, e.spellID, ns.Professions.Skill(e.line) or 0)
+    local r = T.RowOf(e.line, e.spellID)
     if not (r and r.valueSrc == "vendor") then return "Now post them on the auction house." end
   end
   return "Now sell them to a merchant."
@@ -1925,17 +2479,21 @@ function T.StepFor(j, s)
   todo[3] = mail or bank
   local p = ns.AH.purchase
   -- where you're standing first: do everything you can there
+  if ns.AH.IsOpen() and p and p.stage == "confirm" then
+    return 1, "Click OK to buy it at that price (right-click cancels).", todo
+  end
+  local postFirst = T.PostFirst(j)
+  if postFirst then return 5, postFirst, todo end
   local bagNote = T.BagNote(j) -- (only at the mailbox or a merchant) not enough bag room: that comes first
   if bagNote then
     return ns.Inventory.mailOpen and 3 or 2, bagNote, todo
   elseif ns.Inventory.mailOpen and mail then
     return 3, "Click Take from mail. It only takes what this batch needs.", todo
   elseif ns.Inventory.bankOpen and bank then
-    return 3, "Click Take on each mat that's in your bank.", todo
+    if #T.FitBankWant() == 0 then return 3, "|cffeb6161Your bags are full.|r Make some room, then click Take from bank.", todo end
+    return 3, "Click Take from bank. It only takes what this batch needs.", todo
   elseif ns.Vendor.open and vendHere then
     return 2, "Click Buy vendor mats. It only buys what this batch needs.", todo
-  elseif ns.AH.IsOpen() and p and p.stage == "confirm" then
-    return 1, "Click OK to buy it at that price (right-click cancels).", todo
   elseif ns.AH.IsOpen() and todo[1] and ahListed then
     return 1, "Click Buy next, then OK. Repeat until everything is bought.", todo
   elseif s.part then
@@ -1973,7 +2531,231 @@ function T.ShowStep(j, s)
   return h
 end
 
+-- ---------------------------------------------------------------- the top block (Moe, 2026-12-28)
+-- A batch is one block across the top of the screen, from the left edge to just before the minimap: what to do now on
+-- the left, the recipes in the middle, every mat on the right. Nothing to drag. While the auction house, mailbox, a
+-- merchant or the bank is open it's lower, so it fits above them. Off: the "Window" button on it, or /mmc strip.
+-- It's the same frame as the batch window, laid out another way. An enchant keeps its small box.
+T.TOP_FULL, T.TOP_SHORT = 232, 110
+T.TOP_Y, T.TOP_PAD = 2, 16 -- (the game opens its windows 116 down: 2 + 110 stays clear of them)
+function T.TopShort()
+  if _G.ClassTrainerFrame and _G.ClassTrainerFrame:IsShown() then return true end -- (a trainer opens in the same spot)
+  if ns.UI.BookWindow and ns.UI.BookWindow() then return true end -- the crafting window: the block never covers it
+  return (ns.AH.IsOpen() or ns.Inventory.mailOpen or ns.Inventory.bankOpen or ns.Vendor.open) and true or false
+end
+-- left and right edge in screen units, read from the real screen and minimap so it fits any resolution
+function T.TopSpot(bottom)
+  local w, h = UIParent:GetWidth() or 0, UIParent:GetHeight() or 0
+  if w < 800 then w = 1365 end
+  if h < 400 then h = 768 end
+  local left, right = T.TOP_PAD, w - T.TOP_PAD
+  local mm = _G.Minimap
+  local ml = mm and mm.IsShown and mm:IsShown() and mm:GetLeft()
+  local mt = ml and mm:GetTop()
+  if ml and mt then
+    local r = (mm:GetEffectiveScale() or 1) / (UIParent:GetEffectiveScale() or 1)
+    -- a minimap in the top right corner: stop before it
+    if ml * r > w / 2 and h - mt * r < bottom then right = ml * r - T.TOP_PAD end
+  end
+  return left, right
+end
+local function Lines(fs, n) if fs.SetMaxLines then fs:SetMaxLines(n) end end
+local function FontSize(fs, size)
+  local file, now, flags = fs:GetFont()
+  if file and now ~= size then fs:SetFont(file, size, flags or "") end
+end
+-- in front of everything on screen (clock, damage meter, the game's windows); only the game's own yes / no
+-- questions and tooltips go over it
+T.TOP_LEVEL = 5000
+
+-- back to a window of its own (or the small enchant box): undo what T.LayoutTop changed, where you left it
+function T.LayoutWindow()
+  if frame.placed ~= "top" then return end
+  frame.placed = false
+  T.paneW = nil
+  frame:SetScale(ns.Scale())
+  frame:SetFrameStrata("MEDIUM"); frame:SetFrameLevel(10)
+  frame:SetBackdropColor(0.07, 0.08, 0.09, 0.94)
+  local sb, rh = frame.stepBox, frame.rhead
+  frame.title:SetHeight(30); frame.title.icon:SetSize(28, 28)
+  FontSize(sb.text, 15)
+  frame.title:ClearAllPoints(); frame.title:SetPoint("TOPLEFT", 10, -8); frame.title:SetPoint("TOPRIGHT", -148, -8)
+  frame.profit:ClearAllPoints(); frame.profit:SetPoint("TOPLEFT", 12, -50); frame.profit:SetPoint("RIGHT", frame, "RIGHT", -12, 0)
+  frame.profit:Show(); frame.status:Show()
+  frame.close:ClearAllPoints(); frame.close:SetPoint("TOPRIGHT", -8, -10)
+  frame.mini:ClearAllPoints(); frame.mini:SetPoint("RIGHT", frame.close, "LEFT", -4, 0)
+  frame.stripSwitch:ClearAllPoints(); frame.stripSwitch:SetPoint("RIGHT", frame.mini, "LEFT", -4, 0); frame.stripSwitch:SetWidth(78)
+  sb:ClearAllPoints(); sb:SetPoint("TOPLEFT", 10, -64); sb:SetPoint("TOPRIGHT", -10, -64)
+  sb:EnableMouse(false)
+  sb.text:ClearAllPoints(); sb.text:SetPoint("TOPLEFT", 10, -27); sb.text:SetPoint("TOPRIGHT", -10, -27)
+  Lines(sb.text, 0); sb.strip:Show()
+  frame.craft:SetHeight(32); frame.rbuy:SetHeight(32)
+  rh:SetSize(RIGHTW, 40); rh.meta:Show(); rh.line:Show()
+  for _, r in ipairs(rows) do r.count:SetWidth(70) end
+  frame:ClearAllPoints()
+  local pos = ns.db.tracker
+  if pos and pos.point then frame:SetPoint(pos.point, UIParent, pos.relPoint, pos.x, pos.y) else T.DefaultPosition() end
+end
+
+-- lay the batch window out as the block (after T.Refresh filled everything in, never in combat)
+-- s: nrec, doneN (lines on the left), shown (mat lines), needH (the "Missing" lines' height)
+function T.LayoutTop(s)
+  local short = T.TopShort()
+  -- above the auction house there are only so many pixels: bigger text sizes apply to the full block
+  local sc = short and math.min(1, ns.Scale()) or ns.Scale()
+  local H = short and T.TOP_SHORT or T.TOP_FULL
+  local left, right = T.TopSpot(T.TOP_Y + H * sc)
+  local W = (right - left) / sc
+  frame.placed, T.short = "top", short
+  frame:SetScale(sc)
+  if frame:GetFrameStrata() ~= "HIGH" then frame:SetFrameStrata("HIGH") end
+  if frame:GetFrameLevel() ~= T.TOP_LEVEL then frame:SetFrameLevel(T.TOP_LEVEL) end
+  frame:SetBackdropColor(0.07, 0.08, 0.09, 1) -- solid: nothing shows through
+  frame:ClearAllPoints()
+  frame:SetPoint("TOPLEFT", UIParent, "TOPLEFT", left / sc, -T.TOP_Y / sc)
+  frame:SetSize(W, H)
+
+  -- columns: what to do | recipes | mats | the small buttons
+  local L = W >= 1500 and 430 or W >= 1250 and 390 or 330
+  local M, GUT = LEFTW, 60
+  local xM = 10 + L + 14
+  local xR = xM + M + 20
+  local R = W - xR - 14 - GUT - 8
+  if R < 300 then M, xR = 0, xM; R = W - xR - 14 - GUT - 8 end -- a very narrow screen: the mats come first
+  local cols = R >= 1100 and 3 or R >= 640 and 2 or 1
+  local cw = math.floor((R - (cols - 1) * 16) / cols)
+  T.topCols = cols
+
+  -- small buttons, top right
+  frame.close:ClearAllPoints(); frame.close:SetPoint("TOPRIGHT", -8, -8)
+  frame.mini:ClearAllPoints(); frame.mini:SetPoint("RIGHT", frame.close, "LEFT", -4, 0)
+  frame.stripSwitch:ClearAllPoints(); frame.stripSwitch:SetPoint("TOPRIGHT", frame.close, "BOTTOMRIGHT", 0, -4); frame.stripSwitch:SetWidth(56)
+
+  -- left: title, money, the step, the mats in one line, the main buttons
+  local sb = frame.stepBox
+  frame.title:ClearAllPoints(); frame.title:SetPoint("TOPLEFT", 10, short and -4 or -8); frame.title:SetWidth(L)
+  -- (short: title 4-26, step 29-69, buttons 74-104)
+  frame.title:SetHeight(short and 22 or 30); frame.title.icon:SetSize(short and 22 or 28, short and 22 or 28)
+  frame.profit:ClearAllPoints(); frame.profit:SetPoint("TOPLEFT", 12, -42); frame.profit:SetWidth(L - 2)
+  frame.profit:SetShown(not short); frame.status:SetShown(not short); frame.statusHover:SetShown(not short)
+  sb:ClearAllPoints(); sb:SetPoint("TOPLEFT", 10, short and -29 or -62); sb:SetWidth(L)
+  sb:EnableMouse(true) -- (hover: the whole text)
+  sb.strip:SetShown(not short)
+  local ty = short and -5 or -27
+  FontSize(sb.text, short and 13 or 15)
+  sb.text:ClearAllPoints(); sb.text:SetPoint("TOPLEFT", 10, ty); sb.text:SetPoint("TOPRIGHT", -10, ty)
+  Lines(sb.text, 2)
+  local sh = short and 40 or (27 + math.max(17, math.min(36, sb.text:GetStringHeight() or 17)) + 8)
+  sb:SetHeight(sh)
+  frame.status:ClearAllPoints(); frame.status:SetPoint("TOPLEFT", 12, -62 - sh - 6); frame.status:SetWidth(L - 2)
+  frame.statusHover:ClearAllPoints(); frame.statusHover:SetPoint("TOPLEFT", 12, -62 - sh - 6); frame.statusHover:SetWidth(L - 2)
+  local bh = short and 30 or 34
+  local by = short and -74 or -(H - 8 - bh)
+  local buyOn, craftOn = frame.rbuy:IsShown(), frame.craft:IsShown()
+  -- the price needs the room: Buy next gets the bigger part when both are there
+  local bw = (buyOn and craftOn) and math.floor((L - 8) * 0.58) or L
+  if buyOn then frame.rbuy:ClearAllPoints(); frame.rbuy:SetPoint("TOPLEFT", 10, by); frame.rbuy:SetSize(bw, bh) end
+  if craftOn then
+    frame.craft:ClearAllPoints(); frame.craft:SetPoint("TOPLEFT", buyOn and (18 + bw) or 10, by)
+    frame.craft:SetSize(buyOn and (L - 8 - bw) or L, bh)
+  end
+
+  -- middle: the recipes
+  local top = -7
+  local ls, lc = frame.lscroll, frame.lchild
+  frame.allRow:ClearAllPoints(); frame.allRow:SetPoint("TOPLEFT", xM, top); frame.allRow:SetShown(M > 0)
+  ls:ClearAllPoints(); ls:SetPoint("TOPLEFT", xM, top - 27); ls:SetSize(LEFTW, math.floor((H + top - 27 - 6) / 28) * 28); ls:SetShown(M > 0) -- (whole lines: none cut in half)
+  if M > 0 then ls.Update() else ls.track:Hide(); ls.thumb:Hide() end
+  frame.split:ClearAllPoints(); frame.split:SetPoint("TOPLEFT", xR - 9, top); frame.split:SetHeight(H - 14); frame.split:SetShown(M > 0)
+
+  -- right: a header line (full block only), what's missing nearby, then the mats side by side
+  local rh = frame.rhead
+  local my = top
+  T.paneW = R
+  rh.meta:Hide(); rh.line:Hide(); frame.cost:Hide()
+  if short then rh:Hide()
+  else
+    rh:ClearAllPoints(); rh:SetPoint("TOPLEFT", xR, top); rh:SetSize(R, 24); rh:Show()
+    local more = (T.sel and T.sel ~= "done") and rh.meta:GetText() or (frame.cost:GetText() or ""):match("^[^\n]*")
+    if more and more ~= "" then rh.name.text:SetText((rh.name.text:GetText() or "") .. "   |cff9a9da4" .. more:gsub("|r", "|r|cff9a9da4") .. "|r") end
+    T.LayoutNeedIcons(rh.pause:IsShown() and 32 or 0)
+    my = top - 27
+  end
+  local nb = frame.needBox
+  local needH = s.needH
+  if needH > 0 and short and needH > 40 then needH = 0; nb:Hide() end -- (no room: the mats come first here)
+  if needH > 0 then
+    nb:ClearAllPoints(); nb:SetPoint("TOPLEFT", xR, my); nb:SetWidth(math.min(R, 420))
+    my = my - needH
+  end
+  local rs, rc = frame.rscroll, frame.rchild
+  local per = math.max(1, math.ceil(s.shown / cols)) -- lines in one column: down the first, then the next
+  T.topPer = per
+  -- mats left over: under the recipes, where the whole lines leave room (a narrow screen: under the mats)
+  local lh = (T.left and M <= 0) and 20 or 0
+  if T.left then PlaceLeftOver(M > 0 and xM or xR, -(H - (short and 19 or 26)), M > 0 and LEFTW or R) end
+  rs:ClearAllPoints(); rs:SetPoint("TOPLEFT", xR, my); rs:SetSize(R, math.max(32, H + my - 6 - lh)); rs:Show()
+  rc:SetSize(R, per * 32)
+  for i, r in ipairs(rows) do
+    local c = math.floor((i - 1) / per)
+    r:SetParent(rc); r:ClearAllPoints(); r:SetWidth(cw); r.link:SetWidth(cw - 96); r.count:SetWidth(108)
+    r:SetPoint("TOPLEFT", rc, "TOPLEFT", c * (cw + 16), -((i - 1) % per) * 32)
+  end
+  rs.Update()
+  T.ScrollToNext()
+end
+-- a window can open or close without telling us (Naowh's, a key, Escape): look a few times a second
+local watch = CreateFrame("Frame")
+function T.WatchTop()
+  if frame and frame:IsShown() and frame.placed == "top" and not InCombatLockdown() and T.TopShort() ~= T.short then T.Refresh() end
+end
+watch:SetScript("OnUpdate", function(self, elapsed)
+  self.t = (self.t or 0) + elapsed
+  if self.t < 0.2 then return end
+  self.t = 0
+  T.WatchTop()
+end)
+-- did a button on the block just open the crafting window? (then you're there to craft: the recipe list stays closed)
+function T.OpenedBook()
+  return T.bookAt ~= nil and GetTime() - T.bookAt < 3 and frame ~= nil and frame:IsShown() and frame.placed == "top"
+end
+-- the block's bottom edge in real screen pixels while it's up (nil otherwise): other windows of ours start below it
+function T.BlockBottom()
+  if not (frame and frame:IsShown() and frame.placed == "top") then return nil end
+  local b = frame:GetBottom()
+  return b and b * (frame:GetEffectiveScale() or 1) or nil
+end
+function T.ToggleStrip()
+  if InCombatLockdown() then ns.Print("Can't change that in combat — try again after.") return end
+  ns.db.strip = (ns.db.strip == false)
+  ns.Print(ns.db.strip and "Batches sit across the top of the screen." or "Batches use the window. Back to the top: the \"To top\" button on it, or /mmc strip.")
+  if frame and frame:IsShown() then T.Refresh() end
+end
+ns.On("StripToggle", function() T.ToggleStrip() end)
+-- the screen changed, or a window opened / closed that the block makes room for
+for _, ev in ipairs({ "UI_SCALE_CHANGED", "DISPLAY_SIZE_CHANGED", "MAIL_SHOW", "MAIL_CLOSED", "MERCHANT_SHOW", "MERCHANT_CLOSED",
+  "BANKFRAME_OPENED", "BANKFRAME_CLOSED", "AUCTION_HOUSE_SHOW", "AUCTION_HOUSE_CLOSED", "TRAINER_SHOW", "TRAINER_CLOSED" }) do
+  ns.RegisterEvent(ev, function() C_Timer.After(0.05, function() if frame and frame.placed == "top" then T.Refresh() end end) end)
+end
+
+-- one redraw needs the same recipe in several places (its line, the title, the picked recipe, the batch total): it's
+-- worked out once and shared. Only for that redraw: the next one starts fresh, and a price or recipe that changes
+-- meanwhile drops it at once, so a warning never comes from an old number.
+function T.RowOf(line, spellID)
+  local o = T.once
+  local skill = ns.Professions.Skill(line) or 0
+  if not o or o.at ~= GetTime() then return ns.Engine.Row(line, spellID, skill) end
+  if o.gen ~= ns.Engine.gen then o.gen = ns.Engine.gen; wipe(o.rows) end
+  local row = o.rows[spellID]
+  if not row then row = ns.Engine.Row(line, spellID, skill); o.rows[spellID] = row end
+  return row
+end
 function T.Refresh()
+  T.once = { at = GetTime(), gen = ns.Engine.gen, rows = {} }
+  T.Redraw()
+  T.once = nil
+end
+function T.Redraw()
   if ns.Inventory.CheckMailOpen then ns.Inventory.CheckMailOpen() end
   local j = Job()
   if not (frame and frame:IsShown() and j) then return end
@@ -2011,9 +2793,8 @@ function T.Refresh()
   else
     T.sel = nil
   end
-  local skill = ns.Professions.Skill(j.line) or 0
-  local cur = ns.Engine.Row(j.line, j.spellID, skill)
-  local row, plan, batchPlan
+  local cur = T.RowOf(j.line, j.spellID)
+  local row, plan, batchPlan, batchInv
   if multi and #j.list == 1 then
     -- one recipe in the batch window: planned exactly like the single box (per craft, live, what you paid)
     row = cur
@@ -2024,10 +2805,10 @@ function T.Refresh()
     row = BatchRow(j)
     T.inv = { spend = true }
     plan = ns.Engine.Plan(row, 1, ns.AH.ladders, T.inv)
-    batchPlan = plan
+    batchPlan, batchInv = plan, T.inv
     if showSel then
       -- the right side shows just the picked recipe's mats
-      row = ns.Engine.Row(sel.line, sel.spellID, ns.Professions.Skill(sel.line) or 0)
+      row = T.RowOf(sel.line, sel.spellID)
       T.inv = { spend = true }
       plan = ns.Engine.Plan(row, sel.qty, ns.AH.ladders, T.inv)
     end
@@ -2044,8 +2825,7 @@ function T.Refresh()
     frame.title.text:SetText("Batch  |cffffffff" .. #j.list .. (#j.list == 1 and " recipe · " or " recipes · ") .. Left(j) .. " to make|r"
       .. (bs and bs > 0 and ("  |cff9a9da4· " .. T.TimeText(bs) .. "|r") or "") .. (np > 0 and ("  |cff9a9da4(" .. np .. " paused)|r") or ""))
     frame.title.text:SetTextColor(unpack(C.accent))
-    frame.profit:SetText((batchPlan.profit and K.SignedMoney(batchPlan.profit) or "—") .. " for the batch " .. (batchPlan.estimated and "|cff9a9da4(est.)|r " or "")
-      .. " |cff9a9da4·|r  " .. T.MatsText(batchPlan))
+    frame.profit:SetText((batchPlan.profit and K.SignedMoney(batchPlan.profit) or "—") .. " for the batch " .. (batchPlan.estimated and "|cff9a9da4(est.)|r " or ""))
   else
     local ss = T.CraftSecs(j.spellID)
     frame.title.text:SetText("Making |cffffffff" .. j.qty .. "×|r " .. (ns.Engine.RecipeName(row) or "?")
@@ -2065,8 +2845,7 @@ function T.Refresh()
     if real and row.profit and per and math.abs(per - row.profit) >= 100 then
       was = "  |cff9a9da4(was " .. K.SignedMoney(row.profit) .. ")|r"
     end
-    frame.profit:SetText(col .. (per and K.SignedMoney(per) or "—") .. "|r each  |cff9a9da4(" .. src .. ")|r" .. was
-      .. (multi and ("  |cff9a9da4·|r  " .. T.MatsText(plan)) or ""))
+    frame.profit:SetText(col .. (per and K.SignedMoney(per) or "—") .. "|r each  |cff9a9da4(" .. src .. ")|r" .. was)
   end
   ShowQty(frame.qty, j.qty)
   frame.qty:SetShown(not multi); frame.minus:SetShown(not multi); frame.plus:SetShown(not multi)
@@ -2084,7 +2863,7 @@ function T.Refresh()
     local e = multi and active[i]
     rr.entry = e or nil
     if e then
-      local er = ns.Engine.Row(e.line, e.spellID, ns.Professions.Skill(e.line) or 0)
+      local er = T.RowOf(e.line, e.spellID)
       rr.icon:SetTexture(ns.Engine.RecipeIcon(er))
       local name = ns.Engine.RecipeName(er) or "?"
       if e.qty > 0 then
@@ -2108,12 +2887,11 @@ function T.Refresh()
         rr.tm:SetText((sec and not e.paused and not cd) and (T.TimeText(sec * e.qty):gsub("≈ ", "")) or "")
         rr.pft:SetText(er.profit and ((er.profit >= 0 and "|cff66d17a+" or "|cffeb6161-") .. ns.FormatMoney(math.abs(er.profit), true) .. "|r") or "|cff9a9da4?|r")
         if er.profit and er.profit < 0 then losers = losers + 1 end
-        -- (Take / vendor Buy for one recipe: pick it, then the main Buy button at the top)
-        rr.take:Hide(); rr.vbuy:Hide(); rr.pft:Show()
+        rr.pft:Show()
         ShowQty(rr.n, e.qty); rr.n:Show()
       else
         rr.name:SetText("|cff66d17aDone ·|r |cff9a9da4" .. name .. "  (" .. (e.made or 0) .. " made)|r")
-        rr.pft:SetText(""); rr.take:Hide(); rr.vbuy:Hide(); rr.pause:Hide(); rr.tm:SetText("")
+        rr.pft:SetText(""); rr.pause:Hide(); rr.tm:SetText("")
         rr.name:SetTextColor(unpack(C.dim))
         rr.n:SetText(""); rr.n:Hide()
       end
@@ -2123,9 +2901,6 @@ function T.Refresh()
     else
       rr:Hide()
     end
-  end
-  if multi and losers > 0 then
-    frame.profit:SetText((frame.profit:GetText() or "") .. "  |cffeb6161· " .. losers .. (losers == 1 and " loses" or " lose") .. " money|r")
   end
   local nrec = multi and math.min(#active, MAXREC) or 0
   local matTop = 78 + (nrec > 0 and (nrec * 28 + 6) or 0)
@@ -2140,6 +2915,7 @@ function T.Refresh()
   local costs = { total = 0, est = 0, vendor = 0 }
   local bank = false
   local shown = 0
+  local groups = {} -- the mats by where they are, for the batch window's one-line summary
   -- the rows: each mat, and under a part you're making, that part's own mats (indented) —
   -- so buying everything and making the parts all happens in this one box
   local items = {}
@@ -2148,28 +2924,8 @@ function T.Refresh()
       m.cd = m.makeSpell and m.short > 0 and (m.make or m.dual) and T.CooldownLeft(m.makeSpell) or nil
       if m.cd then WatchCooldown(m.makeSpell, m.cd, m.itemID) end
       items[#items + 1] = { m = m, depth = depth }
-      -- a part you could buy or make: say which is better for this batch, and how long making takes
-      if false and m.dual and m.short > 0 and m.makeSaves then -- (the buy-or-make note is in the Buy / Make tooltips now)
-        local d = m.makeSaves
-        local t = m.makeSecs and (m.makeSecs >= 90 and (math.floor(m.makeSecs / 60 + 0.5) .. " min") or (math.ceil(m.makeSecs) .. " sec"))
-        local txt
-        if math.abs(d) < math.max(100, 0.02 * (m.buyUnit or 0) * m.short) then
-          -- a few coppers either way isn't a reason to spend the time
-          txt = "|cff9a9da4» Same price either way|r" .. (t and ("  ·  buying saves ≈ " .. t) or "")
-        elseif d >= 0 then
-          txt = "|cff66d17a» Making is cheaper|r by " .. ns.FormatMoney(d, true) .. (t and ("  ·  takes ≈ " .. t) or "")
-        else
-          txt = "|cfff5cc55» Buying is cheaper|r by " .. ns.FormatMoney(-d, true) .. (t and ("  ·  making ≈ " .. t) or "")
-        end
-        if m.cd then txt = txt .. "  ·  |cfff5cc55cooldown " .. T.CDText(m.cd) .. "|r" end
-        items[#items + 1] = { note = txt, depth = depth }
-      end
-      if depth < 2 and m.makeSpell and m.make and m.short > 0 and not (m.fromBank > 0 and ns.Inventory.bankOpen) then
-        local data = ns.RecipeData[m.makeSpell]
-        local yield = data and data.output and data.output.quantity or 1
-        local sub = ns.Engine.Row(data.skillLine, m.makeSpell, ns.Professions.Skill(data.skillLine) or 0)
-        local crafts = math.max(1, math.ceil(m.short / yield))
-        local subPlan = ns.Engine.Plan(sub, crafts, ns.AH.ladders, T.inv)
+      if OpensPart(m, depth) then
+        local subPlan, crafts = PartPlan(m, T.inv)
         local ready = true
         -- how many of the part your bags can make right now (some is enough to start — Moe, 2026-12-18:
         -- 40 Linen Cloth in bags made 20 bolts, but Make said "get the mats first" because 77 were needed)
@@ -2238,6 +2994,7 @@ function T.Refresh()
       r.icon:SetTexture(ns.GetItemIcon(g[1].itemID))
       local ready, short, here, cost = 0, 0, 0, 0
       for _, vm in ipairs(g) do
+        AddGroup(groups, vm.short <= 0 and "ready" or "vendor", vm.itemID, vm.short <= 0 and vm.need or vm.short)
         if vm.short <= 0 then ready = ready + 1
         else
           short = short + 1
@@ -2285,14 +3042,10 @@ function T.Refresh()
       local b = r.buy
       b.label:SetTextColor(unpack(C.text))
       local est = (not m.vendor and not m.make) and EstUnit(j, m) or nil
-      if m.short > 0 and not m.make and not (m.fromBank > 0 and ns.Inventory.bankOpen) then
+      local counts, now, few = BuyLeft(j, m)
+      if counts then
         costs.any = true
-        local now = m.buyCost or (est and est * m.short)
-        -- not enough listed right now: the rest is priced at the estimate and the total says so
-        if m.live and not m.estLive and (m.available or 0) < m.short then
-          costs.notEnough = true
-          now = (m.buyCost or 0) + (est or 0) * (m.short - (m.available or 0))
-        end
+        if few then costs.notEnough = true end
         if now then costs.total = costs.total + now else costs.unpriced = true end
         if est then costs.est = costs.est + est * m.short end
         if m.vendor then costs.est = costs.est + (m.buyCost or 0); costs.vendor = costs.vendor + (m.buyCost or 0) end
@@ -2304,27 +3057,34 @@ function T.Refresh()
       if m.fromBank > 0 and ns.Inventory.bankOpen then
         need[#need + 1] = m.fromBank .. " " .. K.ItemName(m.itemID) .. " (bank)"
         bank = true
+        AddGroup(groups, "bank", m.itemID, m.fromBank)
         b:SetLabel("|cff8cbfffTake " .. m.fromBank .. "|r"); b:Enable()
       elseif m.short <= 0 and m.fromBank > 0 then
         need[#need + 1] = m.fromBank .. " " .. K.ItemName(m.itemID) .. " (bank)"
         bank = true
+        AddGroup(groups, "bank", m.itemID, m.fromBank)
         b:SetLabel("|cff8cbfffBank|r"); b:Disable()
       elseif m.short <= 0 and (m.fromMail or 0) > 0 then
         need[#need + 1] = m.fromMail .. " " .. K.ItemName(m.itemID) .. " (mailbox)"
+        AddGroup(groups, "mail", m.itemID, m.fromMail)
         -- at the mailbox: Take pulls every mat this box is waiting on out of the mail
         if ns.Inventory.mailOpen then b:SetLabel("|cfff5cc55Take " .. m.fromMail .. "|r"); b:Enable()
         else b:SetLabel("|cfff5cc55In mailbox|r"); b:Disable() end
       elseif m.short <= 0 then
+        AddGroup(groups, "ready", m.itemID, m.need)
         b:SetLabel("|TInterface\\RaidFrame\\ReadyCheck-Ready:14|t"); b:Disable()
       elseif m.make then
         need[#need + 1] = m.short .. " " .. K.ItemName(m.itemID) .. (m.cd and (" (make · cooldown " .. T.CDText(m.cd) .. ")") or " (make)")
+        AddGroup(groups, "make", m.itemID, m.short)
         b:SetLabel("|cff9a9da4Buy|r"); b:Enable() -- (shown only when you could buy it instead)
       elseif m.vendor then
         need[#need + 1] = m.short .. " " .. K.ItemName(m.itemID) .. " (vendor)"
+        AddGroup(groups, "vendor", m.itemID, m.short)
         if m.atMerchant then b:SetLabel("Buy " .. m.short); b:Enable()
         else b:SetLabel("|cff8cbfffVendor|r" .. (m.buyCost and ("  " .. Compact(m.buyCost)) or "")); b:Disable() end
       elseif ns.AH.IsOpen() then
         need[#need + 1] = m.short .. " " .. K.ItemName(m.itemID)
+        AddGroup(groups, "ah", m.itemID, m.short)
         if p and p.itemID == m.itemID then
           if p.stage == "confirm" then b:SetLabel((p.moved and "|cffeb6161" or "") .. "OK " .. Price(p.total) .. (p.moved and "|r" or "")); b:Enable()
           else b:SetLabel("…"); b:Disable() end
@@ -2338,6 +3098,7 @@ function T.Refresh()
         end
       else
         need[#need + 1] = m.short .. " " .. K.ItemName(m.itemID) .. " (AH)"
+        AddGroup(groups, "ah", m.itemID, m.short)
         -- next to a Make button there's only room for the price
         b:SetLabel(m.buyCost and ((narrow and "≈" or "AH  ≈") .. Compact(m.buyCost)) or (narrow and "?" or "AH  ?")); b:Disable()
       end
@@ -2391,6 +3152,14 @@ function T.Refresh()
   end
   if #searched > 0 then ns.AH.Search(searched) end
   T.mailWant = mailWant
+  T.matGroups = groups
+  if multi then
+    -- the top line's "to buy" is the number under the mats (all of the batch, also while one recipe is picked)
+    local left, unpriced = costs.total, costs.unpriced
+    if batchPlan ~= plan then left, unpriced = T.ToBuy(j, batchPlan, batchInv) end
+    frame.profit:SetText((frame.profit:GetText() or "") .. "  |cff9a9da4·|r  " .. T.MatsText(batchPlan, left, unpriced)
+      .. (losers > 0 and ("  |cffeb6161· " .. losers .. (losers == 1 and " loses" or " lose") .. " money|r") or ""))
+  end
   -- outline these in your bags: green = have all of it, gold = still need more
   local bagMarks = {}
   for _, it in ipairs(items) do
@@ -2419,8 +3188,9 @@ function T.Refresh()
           or "  |cff9a9da4(live)|r")
         .. (costs.notEnough and "  |cffeb6161· not enough listed|r" or "")
     end
-    if costs.vendor > 0 then txt = txt .. "\n|cff8cbfffincl. " .. ns.FormatMoney(costs.vendor, true) .. " of vendor mats|r" end
-    if plan.cost and plan.cost > 0 then txt = txt .. "\n|cff9a9da4All mats at today's prices: " .. ns.FormatMoney(plan.cost, true) .. "|r" end
+    if costs.vendor > 0 then txt = txt .. (multi and "  |cff9a9da4·|r  " or "\n") .. "|cff8cbfffincl. " .. ns.FormatMoney(costs.vendor, true) .. " of vendor mats|r" end
+    -- (the batch window says what all the mats cost at the top)
+    if not multi and plan.cost and plan.cost > 0 then txt = txt .. "\n|cff9a9da4All mats at today's prices: " .. ns.FormatMoney(plan.cost, true) .. "|r" end
     if plan.stations then txt = txt .. "\n" .. T.StationLine(plan) end
     frame.cost:SetText(txt)
     frame.cost:SetPoint("TOPLEFT", 10, y); frame.cost:SetPoint("TOPRIGHT", -10, y)
@@ -2469,7 +3239,8 @@ function T.Refresh()
     for _, t in ipairs(need) do if t ~= mine then rest[#rest + 1] = t end end
     local saves = (pm.makeSaves and pm.makeSaves > 0) and (", saves " .. ns.FormatMoney(pm.makeSaves, true)) or ""
     local makeN = math.min(pm.short, n * yield)
-    frame.status:SetText((multi and "|cff66d17aReady to make: " or "|cff66d17aFirst: make ") .. makeN .. (makeN < pm.short and (" of " .. pm.short) or "") .. " " .. pname .. "|r  |cff9a9da4(its mats are in your bags" .. saves .. ")|r"
+    -- (the batch window says "make that part first" on its step line)
+    frame.status:SetText(multi and T.MatSummary(groups) or "|cff66d17aFirst: make " .. makeN .. (makeN < pm.short and (" of " .. pm.short) or "") .. " " .. pname .. "|r  |cff9a9da4(its mats are in your bags" .. saves .. ")|r"
       .. (#rest > 0 and ("\nThen still need: " .. table.concat(rest, ", ") .. ".") or "\nThen the rest."))
     local sh = math.max(16, frame.status:GetStringHeight() or 16)
     frame.craft:ClearAllPoints(); frame.craft:SetPoint("TOPLEFT", 10, y - sh - 6)
@@ -2485,10 +3256,7 @@ function T.Refresh()
     local where
     -- (what to do about it is said on the step line above: T.ShowStep)
     if done then where = ""
-    elseif ready then where = "|cff66d17aYou have everything.|r"
-    else
-      where = "Still need: " .. table.concat(need, ", ") .. "."
-    end
+    else where = T.MatSummary(groups) end
     frame.status:SetText(where)
     local sh = math.max(16, frame.status:GetStringHeight() or 16)
     if readyIdx and not done then
@@ -2560,12 +3328,18 @@ function T.Refresh()
     end
   end
   if multi then
+    local topOn = ns.db.strip ~= false -- across the top of the screen (T.LayoutTop, at the end), or the window
+    if not topOn then T.LayoutWindow() end
+    frame.stripSwitch:SetLabel(topOn and "Window" or "To top"); frame.stripSwitch:Show()
+    if not topOn then frame.title:SetPoint("TOPRIGHT", -148, -8) end
     -- the wide window: title + profit, then what's next and Craft (always in sight), then the two sides
     frame:SetWidth(WIDE)
     -- the step line first (what to do now), then what's still needed
     local y0 = -64 - T.ShowStep(j, { done = done0, items = items, readyIdx = readyIdx, part = part and not done0 }) - 8
     frame.status:ClearAllPoints(); frame.status:SetPoint("TOPLEFT", 10, y0); frame.status:SetPoint("TOPRIGHT", -10, y0)
     local sh = math.max(16, frame.status:GetStringHeight() or 16)
+    local hov = frame.statusHover
+    hov:ClearAllPoints(); hov:SetPoint("TOPLEFT", 10, y0); hov:SetPoint("TOPRIGHT", -10, y0); hov:SetHeight(sh); hov:Show()
     local yy = y0 - sh - 6
     -- the two main buttons share a line: Buy next on the left, Craft on the right (alone: Craft gets the whole line)
     T.BuyAllLabel()
@@ -2578,7 +3352,7 @@ function T.Refresh()
     end
     if buyOn or craftOn then yy = yy - 32 - 8 end
     local top = yy
-    -- needed nearby (top of the right side): the window grows by what it takes
+    -- needed nearby: icons on the right side's header; the window only grows for something missing you can buy or make
     local needH = T.RefreshNeeds(j)
     local bottom = -(TALL + needH - 12)
     -- left: All recipes (fixed), then each recipe in a scroll area
@@ -2603,7 +3377,7 @@ function T.Refresh()
     else
       dn:Hide()
     end
-    ls.Update()
+    if not topOn then ls.Update() end
     -- right: the picked recipe (or All) as a header, its mats in a scroll area, then the cost at the bottom
     local rh = frame.rhead
     if T.sel == "done" then
@@ -2613,7 +3387,7 @@ function T.Refresh()
         local e = doneList[i]
         r.mat, r.group, r.readyg = nil, nil, false
         if e then
-          local er = ns.Engine.Row(e.line, e.spellID, ns.Professions.Skill(e.line) or 0)
+          local er = T.RowOf(e.line, e.spellID)
           made = made + (e.made or 0)
           r.icon:ClearAllPoints(); r.icon:SetPoint("LEFT", 0, 0); r.icon:SetTexture(ns.Engine.RecipeIcon(er))
           r.name:SetText(ns.Engine.RecipeName(er) or "?")
@@ -2635,11 +3409,11 @@ function T.Refresh()
       rh.meta:SetText("finished in this batch")
       rh.pause:Hide()
     elseif showSel then
-      local er = ns.Engine.Row(sel.line, sel.spellID, ns.Professions.Skill(sel.line) or 0)
+      local er = T.RowOf(sel.line, sel.spellID)
       local sec = T.CraftSecs(sel.spellID)
       rh.name.text:SetText((ns.Engine.RecipeName(er) or "?") .. "  |cffffffff×" .. sel.qty .. "|r")
       rh.meta:SetText((sec and (T.TimeText(sec * sel.qty) .. "  ·  ") or "") .. (er.profit and ((er.profit >= 0 and "|cff66d17a+" or "|cffeb6161-") .. ns.FormatMoney(math.abs(er.profit), true) .. "|r each") or "")
-        .. "  ·  " .. T.MatsText(plan))
+        .. "  ·  " .. T.MatsText(plan, costs.total, costs.unpriced))
       rh.pause:SetLabel(sel.paused and "|cff66d17a>|r" or "II"); rh.pause:Show()
     else
       local bs = BatchSecs(j)
@@ -2648,6 +3422,7 @@ function T.Refresh()
       rh.pause:Hide()
     end
     rh:ClearAllPoints(); rh:SetPoint("TOPLEFT", RIGHTX, top); rh:Show()
+    T.LayoutNeedIcons(rh.pause:IsShown() and 32 or 0)
     if needH > 0 then
       frame.needBox:ClearAllPoints(); frame.needBox:SetPoint("TOPLEFT", RIGHTX, top - 44); frame.needBox:SetWidth(RIGHTW)
     end
@@ -2665,13 +3440,19 @@ function T.Refresh()
       r:SetParent(rc)
       r:ClearAllPoints(); r:SetWidth(RIGHTW); r.link:SetWidth(RIGHTW - 96); r:SetPoint("TOPLEFT", rc, "TOPLEFT", 0, -(i - 1) * 32)
     end
-    rs.Update()
-    ScrollToNext()
+    if not topOn then rs.Update(); ScrollToNext() end
     frame.split:ClearAllPoints(); frame.split:SetPoint("TOPLEFT", RIGHTX - 10, top); frame.split:SetHeight(math.max(1, top - bottom)); frame.split:Show()
-    frame:SetHeight(TALL + needH)
+    local left = FillLeftOver(j)
+    if topOn then T.LayoutTop({ needH = needH, shown = shown })
+    else
+      if left then PlaceLeftOver(10, -(TALL + needH - 6), WIDE - 20) end -- a line of its own at the bottom
+      frame:SetHeight(TALL + needH + (left and 20 or 0))
+    end
   else
+    T.LayoutWindow()
     frame:SetWidth(WIDTH)
-    frame.stepBox:Hide()
+    frame.stripSwitch:Hide(); frame.title:SetPoint("TOPRIGHT", -66, -8)
+    frame.stepBox:Hide(); frame.statusHover:Hide(); frame.leftRow:Hide()
     frame.allRow:Hide(); frame.rhead:Hide(); frame.rbuy:Hide(); frame.split:Hide()
     if frame.needBox then frame.needBox:Hide() end
     frame.lscroll:Hide(); frame.rscroll:Hide(); frame.doneRow:Hide()
@@ -2712,24 +3493,6 @@ function T.HighlightMats(spellID)
     if r.hl then r.hl:SetShown(m ~= nil and set[m.itemID] == true) end
   end
 end
--- what one batch recipe still needs from the mail: { [itemID] = n } (its own need minus what's in your bags), nil if nothing
-function T.RecipeMailWant(e)
-  local want, any = {}, false
-  for _, r in ipairs(ns.RecipeData[e.spellID] and ns.RecipeData[e.spellID].reagents or {}) do
-    local short = r.quantity * e.qty - (ns.GetItemCount(r.itemID) or 0)
-    local inMail = ns.Inventory.InMail(r.itemID) or 0
-    if short > 0 and inMail > 0 then want[r.itemID] = math.min(short, inMail); any = true end
-  end
-  return any and want or nil
-end
-function T.TakeForRecipe(e)
-  -- worked out again before every take (the bags fill as it goes), only what fits
-  if ns.CrateMail then ns.CrateMail.Take(function()
-    if T.FreeSlots() <= 0 then return {} end
-    return (T.FitMailWant(Job(), e))
-  end) end
-end
-
 -- one batch recipe's vendor mats that THIS merchant sells and your bags are short of: { [itemID] = n }, nil if none.
 -- A mat you make (Cured Heavy Hide) counts its own vendor mats (Salt) for the ones you still have to make.
 local function VendorNeeds(spellID, crafts, want, depth)
@@ -2750,41 +3513,13 @@ local function VendorNeeds(spellID, crafts, want, depth)
   end
 end
 T.VendorNeeds = VendorNeeds
-function T.RecipeVendorWant(e)
-  if not (e and e.qty and e.qty > 0 and ns.Vendor.open) then return nil end
-  local want = {}
-  VendorNeeds(e.spellID, e.qty, want, 0)
-  local out, any = {}, false
-  for id, n in pairs(want) do
-    local short = n - (ns.GetItemCount(id) or 0)
-    if short > 0 and ns.Vendor.MerchantIndex(id) then out[id] = short; any = true end
-  end
-  return any and out or nil
-end
-function T.RecipeVendorTip(owner, e)
-  GameTooltip:SetOwner(owner, "ANCHOR_LEFT")
-  GameTooltip:AddLine("Buy this recipe's vendor mats")
-  local total = 0
-  for id, n in pairs(T.RecipeVendorWant(e) or {}) do
-    local unit = ns.Vendor.Price(id)
-    total = total + (unit or 0) * n
-    GameTooltip:AddDoubleLine(n .. "× " .. K.ItemName(id), unit and K.Money(unit * n) or "?", 1, 1, 1, 0.8, 0.8, 0.8)
-  end
-  if total > 0 then GameTooltip:AddDoubleLine("Total", K.Money(total), 1, 1, 1, 1, 1, 1) end
-  GameTooltip:AddLine("Only what " .. e.qty .. "× this recipe still needs — the other recipes' mats aren't bought. Vendor mats at the bottom still buys for the whole batch.", 0.6, 0.6, 0.6, true)
-  GameTooltip:Show()
-end
-function T.BuyVendorForRecipe(e)
-  T.BuyVendorFit(Job(), e) -- only what fits in your bags
-end
-
 function T.TakeFromMail()
   -- worked out fresh before every take (what's in your bags now and how much room is left), so it stops once
   -- this trip's crafts are covered or your bags are full
   local j = Job()
   local only = T.SelEntry(j)
   local _, plan = T.FitMailWant(j, only)
-  if plan.total == 0 then ns.Print("Bags full — post what you've made first.") return end
+  if plan.total == 0 then T.FullPrint() return end
   if ns.CrateMail then ns.CrateMail.Take(function()
     if T.FreeSlots() <= 0 then return {} end
     return (T.FitMailWant(Job(), T.SelEntry(Job())))
@@ -2793,7 +3528,7 @@ end
 
 -- the grouped vendor mats: what each is, how many you have / need, its price, and whether this merchant sells it
 function T.VendorGroupTip(owner, g)
-  GameTooltip:SetOwner(owner, "ANCHOR_LEFT")
+  T.TipAt(owner, "ANCHOR_LEFT")
   GameTooltip:AddLine("Vendor mats")
   for _, m in ipairs(g) do
     local done = m.short <= 0
@@ -2806,23 +3541,12 @@ function T.VendorGroupTip(owner, g)
   GameTooltip:AddLine(any and "Click: buys everything this merchant has, in one go." or "Open a merchant that sells them (Trade Goods / your profession's supplier), then click Buy all.", 0.6, 0.6, 0.6, true)
   GameTooltip:Show()
 end
-function T.BuyVendorGroup(g)
-  do local j = Job(); T.BuyVendorFit(j, T.SelEntry(j)); return end
-  local got, missing = {}, {}
-  for _, m in ipairs(g) do
-    if m.short > 0 then
-      if m.atMerchant and ns.Vendor.Buy(m.itemID, m.short) then got[#got + 1] = m.short .. " " .. K.ItemName(m.itemID)
-      else missing[#missing + 1] = K.ItemName(m.itemID) end
-    end
-  end
-  if #got > 0 then ns.Print("Bought " .. table.concat(got, ", ") .. ".") end
-  if #missing > 0 then ns.Print("This merchant doesn't sell: " .. table.concat(missing, ", ") .. ".") end
-end
+function T.BuyVendorGroup() local j = Job(); T.BuyVendorFit(j, T.SelEntry(j)) end
 
 -- "Needs a Tanning Rack nearby · 1 rack (good for up to 34) · 9s 40c (in the profit)"
 function T.StationLine(plan)
   local st = plan.station
-  return "|cfff5cc55Needs a " .. st.name .. " nearby|r  ·  " .. plan.stations .. (plan.stations == 1 and " rack" or " racks")
+  return "|cfff5cc55Needs " .. ns.A(st.name) .. " nearby|r  ·  " .. plan.stations .. (plan.stations == 1 and " rack" or " racks")
     .. (plan.perStation and (" (good for up to " .. plan.perStation .. " each)") or "")
     .. (plan.stationCost and ("  ·  " .. ns.FormatMoney(plan.stationCost, true) .. " in the profit") or "")
 end
@@ -2849,7 +3573,7 @@ function T.BuyClicked(m, mouse)
     local j = Job()
     local fit = j and select(1, T.FitVendorWant(j, T.SelEntry(j)))
     local n = fit and math.min(m.short, fit[m.itemID] or 0) or m.short
-    if n <= 0 then ns.Print("Bags full — post what you've made first.") return end
+    if n <= 0 then T.FullPrint() return end
     if ns.Vendor.Buy(m.itemID, n) then ns.Print("Bought " .. n .. " " .. K.ItemName(m.itemID) .. ".") end
     return
   end
@@ -2857,7 +3581,12 @@ function T.BuyClicked(m, mouse)
   if not p then ns.AH.StartBuy(m.itemID, m.short, m.buyCost) end
 end
 
-ns.On("SizeChanged", function() if frame then frame:SetScale(ns.Scale()) end end)
+ns.On("SizeChanged", function()
+  if not frame then return end
+  if frame.placed == "top" then T.Refresh() return end
+  local function Rescale() if frame.placed ~= "top" then frame:SetScale(ns.Scale()) end end
+  if not ns.UI.Busy("trackerScale", Rescale) then Rescale() end -- (secure buttons inside: not in combat)
+end)
 
 function T.Show()
   if not frame then Build() end
@@ -2905,7 +3634,6 @@ local alert
 local function BuildAlert()
   local C = K.C
   alert = CreateFrame("Frame", "MoeMoneyCraftsPriceAlert", frame, "BackdropTemplate")
-  alert:SetPoint("BOTTOMLEFT", frame, "TOPLEFT", 0, 4); alert:SetPoint("BOTTOMRIGHT", frame, "TOPRIGHT", 0, 4)
   alert:SetHeight(70)
   K.Paint(alert, { 0.20, 0.09, 0.07, 0.96 }, C.bad)
   alert.title = K.Text(alert, 13, { 1, 0.6, 0.55 })
@@ -2947,6 +3675,15 @@ function T.PriceAlert(info)
   alert.body:SetText(#lines > 0 and table.concat(lines, "\n") or "Nothing bought. Click Buy to get it at the new price, or × to skip it.")
   alert:SetHeight(34 + math.max(16, alert.body:GetStringHeight() or 16) + 8)
   T.AlertLabel()
+  -- on top of the window; when the batch is across the top: under its right end
+  alert:ClearAllPoints()
+  if frame.placed == "top" then
+    alert:SetFrameStrata("DIALOG"); alert:SetWidth(WIDE)
+    alert:SetPoint("TOPRIGHT", frame, "BOTTOMRIGHT", 0, -4)
+  else
+    alert:SetFrameStrata("MEDIUM")
+    alert:SetPoint("BOTTOMLEFT", frame, "TOPLEFT", 0, 4); alert:SetPoint("BOTTOMRIGHT", frame, "TOPRIGHT", 0, 4)
+  end
   alert:Show()
   return true
 end
@@ -3045,9 +3782,13 @@ for _, name in ipairs({ "DataChanged", "LadderUpdated", "PurchaseChanged", "AHCh
 end
 ns.RegisterEvent("BAG_UPDATE_DELAYED", function() if frame and frame:IsShown() then refreshSoon() end; T.UpdateMini() end)
 ns.RegisterEvent("UNIT_SPELLCAST_SUCCEEDED", function(_, unit, _, spellID)
+  if unit ~= "player" then return end
+  local okC, cost = pcall(ns.Inventory.CostCraft, spellID) -- every craft uses up mats, in a batch or not
+  if not okC then ns.Report("craft cost", cost, true); cost = nil end
   local j = Job()
-  if unit ~= "player" or not j then return end
+  if not j then return end
   Sync(j)
+  UseBought(j, spellID)
   local hit
   for _, e in ipairs(j.list) do if e.spellID == spellID and e.qty > 0 then hit = e break end end
   if not hit then return end
@@ -3055,12 +3796,17 @@ ns.RegisterEvent("UNIT_SPELLCAST_SUCCEEDED", function(_, unit, _, spellID)
   hit.made = (hit.made or 0) + 1
   LearnCraft(spellID)
   Sync(j)
-  LogCraft(j, spellID)
+  LogCraft(j, spellID, cost)
   if ns.History and ns.History.Refresh then pcall(ns.History.Refresh) end
   if Left(j) <= 0 then
     local made = 0
     for _, e in ipairs(j.list) do made = made + (e.made or 0) end
     ns.Print("Done — made " .. made .. ". " .. T.DoneText(j))
+    -- (a moment later: the bags still hold the last craft's mats right now)
+    C_Timer.After(1.5, function()
+      local text = Left(j) <= 0 and T.LeftOverText(j)
+      if text then ns.Print(text) end
+    end)
     C_Timer.After(4, function() if Job() == j and Left(j) <= 0 then T.Stop() end end)
   end
   refreshSoon()
@@ -3347,9 +4093,9 @@ function D.Refresh()
   if t.done > 0 then
     local net = t.got - t.donePaid
     box.score:SetText("Got " .. ns.FormatMoney(t.got, true) .. " of mats · expected " .. ns.FormatMoney(t.doneValue, true)
-      .. " · paid " .. ns.FormatMoney(t.donePaid, true) .. "  →  " .. (net >= 0 and "|cff66d17a+" or "|cffeb6161-") .. ns.FormatMoney(math.abs(net), true) .. "|r")
+      .. " · paid " .. ns.FormatMoney(t.donePaid, true) .. "  »  " .. (net >= 0 and "|cff66d17a+" or "|cffeb6161-") .. ns.FormatMoney(math.abs(net), true) .. "|r")
   else
-    box.score:SetText("Expected " .. ns.FormatMoney(t.value, true) .. " of mats for " .. ns.FormatMoney(t.paid, true) .. " paid  →  |cff66d17a+"
+    box.score:SetText("Expected " .. ns.FormatMoney(t.value, true) .. " of mats for " .. ns.FormatMoney(t.paid, true) .. " paid  »  |cff66d17a+"
       .. ns.FormatMoney(math.max(0, t.value - t.paid), true) .. "|r")
   end
   y = y - 4 - math.max(16, box.score:GetStringHeight() or 16) - 4

@@ -51,6 +51,22 @@ function Prof.KnownDifficulty(line, spellID)
 end
 
 -- ---------------------------------------------------------------- read the open profession window
+local function BaseLine()
+  local base = C_TradeSkillUI.GetBaseProfessionInfo and C_TradeSkillUI.GetBaseProfessionInfo()
+  if not base then return nil end
+  if base.professionID and CRAFTING[base.professionID] then return base.professionID end
+  if base.parentProfessionID and CRAFTING[base.parentProfessionID] then return base.parentProfessionID end
+end
+-- just which profession is open, before its recipes are read (nil while the game is still loading it)
+function Prof.ReadOpenLine()
+  local T = C_TradeSkillUI
+  if not (Prof.windowOpen and T) then return nil end
+  if (T.IsTradeSkillLinked and T.IsTradeSkillLinked()) or (T.IsTradeSkillGuild and T.IsTradeSkillGuild())
+    or (T.IsNPCCrafting and T.IsNPCCrafting()) or (T.IsTradeSkillReady and not T.IsTradeSkillReady()) then return nil end
+  local open = BaseLine()
+  if open then Prof.openLine = open end
+  return open
+end
 local function ScanOpenProfession()
   if not (C_TradeSkillUI and C_TradeSkillUI.GetAllRecipeIDs) then return end
   if C_TradeSkillUI.IsTradeSkillLinked and C_TradeSkillUI.IsTradeSkillLinked() then return end
@@ -67,12 +83,7 @@ local function ScanOpenProfession()
     end
   end
   -- which profession is open right now (for the Craft buttons)
-  local open
-  local base = C_TradeSkillUI.GetBaseProfessionInfo and C_TradeSkillUI.GetBaseProfessionInfo()
-  if base then
-    if base.professionID and CRAFTING[base.professionID] then open = base.professionID
-    elseif base.parentProfessionID and CRAFTING[base.parentProfessionID] then open = base.parentProfessionID end
-  end
+  local open = BaseLine()
   if not open then
     local most = 0
     for line, set in pairs(found) do
@@ -136,6 +147,7 @@ ns.RegisterEvent("LEARNED_SPELL_IN_TAB", function(_, spellID) MarkLearned(spellI
 -- "You have learned how to create a new item: Crispy Bat Wing."
 local LEARN_PATTERN = ERR_LEARN_RECIPE_S and ("^" .. ERR_LEARN_RECIPE_S:gsub("%%s", "(.-)"):gsub("%.$", "%%.?") .. "$")
 ns.RegisterEvent("CHAT_MSG_SYSTEM", function(_, msg)
+  msg = ns.Readable(msg)
   if not (LEARN_PATTERN and msg) then return end
   local name = msg:match(LEARN_PATTERN)
   if not name then return end

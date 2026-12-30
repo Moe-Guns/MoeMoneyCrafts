@@ -8,7 +8,7 @@ ns.History = H
 local ROWS, ROW_H = 20, 26
 local LISTW, DETW = 470, 300
 local W = 16 + LISTW + 14 + DETW + 16
-local DLINES = 18
+local DLINES = 15
 local win
 
 local function When(t)
@@ -98,6 +98,16 @@ local function Build()
   end
   d.more = K.Text(d, 11, C.dim); d.more:SetPoint("TOPLEFT", 10, -54 - DLINES * 22)
   d.total = K.Text(d, 12, C.text); d.total:SetPoint("BOTTOMLEFT", 10, 10); d.total:SetPoint("RIGHT", -10, 0)
+  -- the sum, under a batch with real costs (lines without a number aren't shown, the rest close up)
+  d.sums = {}
+  for i = 1, 5 do
+    local l = {}
+    l.left = K.Text(d, i == 5 and 13 or 12, C.text); l.left:SetWordWrap(false)
+    l.right = K.Text(d, i == 5 and 13 or 12, C.text, "RIGHT"); l.right:SetWidth(90)
+    d.sums[i] = l
+  end
+  d.rule = d:CreateTexture(nil, "ARTWORK"); d.rule:SetColorTexture(1, 1, 1, 0.15)
+  d.rule:SetPoint("BOTTOMLEFT", 10, 30); d.rule:SetPoint("BOTTOMRIGHT", -10, 30); d.rule:SetHeight(1)
   win.detail = d
   win.empty = K.Text(win, 13, C.dim)
   win.empty:SetPoint("TOPLEFT", 26, -80)
@@ -139,7 +149,9 @@ function H.Refresh()
   local st = Status(rec)
   d.head:SetText(When(rec.started) .. "  ·  " .. (STATUS_TEXT[st] or st))
   d.sub:SetText("made " .. made .. " of " .. planned .. (st == "closed" and ("  ·  " .. (planned - made) .. " left") or "")
-    .. (rec.ended and ("  ·  ended " .. When(rec.ended)) or ""))
+    .. (rec.ended and ("  ·  ended " .. When(rec.ended)) or "")
+    .. (rec.skipped and ("  ·  " .. rec.skipped .. " not counted below (a mat has no price)") or ""))
+  local real = ns.Tracker.LogReal(rec)
   for i, l in ipairs(d.lines) do
     local x = rec.list[i]
     if x then
@@ -148,7 +160,9 @@ function H.Refresh()
       l.name:SetText((done and "|cff66d17a" or "") .. name .. (done and "|r" or ""))
       l.made:SetText((x.made or 0) .. "/" .. (x.planned or 0))
       local e = x.earned or 0
-      l.earned:SetText((x.made or 0) > 0 and ((e >= 0 and "|cff66d17a" or "|cffeb6161") .. K.SignedMoney(e) .. "|r") or "")
+      if rec.real then e = ns.Tracker.LogNet(x) end
+      if e and x.used and not x.out then l.earned:SetText("|cff9a9da4used|r") -- (every one went into another recipe of the batch)
+      else l.earned:SetText(e and (x.made or 0) > 0 and ((e >= 0 and "|cff66d17a" or "|cffeb6161") .. K.SignedMoney(e) .. "|r") or "") end
       l.name:Show(); l.made:Show(); l.earned:Show()
     else
       l.name:Hide(); l.made:Hide(); l.earned:Hide()
@@ -156,7 +170,29 @@ function H.Refresh()
   end
   d.more:SetText(#rec.list > DLINES and ("+ " .. (#rec.list - DLINES) .. " more") or "")
   local e = rec.earned or 0
-  d.total:SetText(made > 0 and ("Made you ≈ " .. (e >= 0 and "|cff66d17a" or "|cffeb6161") .. K.SignedMoney(e) .. "|r  |cff9a9da4(prices when crafted)|r") or "|cff9a9da4Nothing made yet.|r")
+  local y = 36
+  local function Sum(l, left, v)
+    local on = real ~= nil and (v ~= nil and math.abs(v) >= 0.5)
+    l.left:SetShown(on); l.right:SetShown(on)
+    if not on then return end
+    l.left:ClearAllPoints(); l.left:SetPoint("BOTTOMLEFT", 10, y)
+    l.right:ClearAllPoints(); l.right:SetPoint("BOTTOMRIGHT", -10, y)
+    l.left:SetText(left); l.right:SetText((v < 0 and "|cffeb6161-" or "|cffffffff") .. ns.FormatMoney(math.abs(v)) .. "|r")
+    y = y + 17
+  end
+  local s = d.sums
+  Sum(s[4], "Lost deposits, station", real and -real.other)
+  Sum(s[3], "Mats you already had  |cff9a9da4(AH price)|r", real and -real.had)
+  Sum(s[2], "Mats you bought", real and -real.paid)
+  Sum(s[1], "Sells for (after 5% cut)", real and real.sells)
+  d.rule:SetShown(real ~= nil)
+  s[5].left:SetShown(real ~= nil); s[5].right:SetShown(real ~= nil)
+  if real then
+    s[5].left:ClearAllPoints(); s[5].left:SetPoint("BOTTOMLEFT", 10, 10); s[5].left:SetText("Made you ≈")
+    s[5].right:ClearAllPoints(); s[5].right:SetPoint("BOTTOMRIGHT", -10, 10)
+    s[5].right:SetText((real.net >= 0 and "|cff66d17a" or "|cffeb6161") .. K.SignedMoney(real.net) .. "|r")
+  end
+  d.total:SetText(real and "" or rec.real and (made > 0 and "|cff9a9da4No prices for these mats yet.|r" or "|cff9a9da4Nothing made yet.|r") or made > 0 and ("Made you ≈ " .. (e >= 0 and "|cff66d17a" or "|cffeb6161") .. K.SignedMoney(e) .. "|r  |cff9a9da4(prices when crafted)|r") or "|cff9a9da4Nothing made yet.|r")
 end
 
 function H.Toggle()

@@ -60,6 +60,12 @@ local function SpellName(spellID)
   return n or nameOf[spellID]
 end
 
+local requested = {} -- spells whose text we asked the game for (once per session each)
+local function RequestSpell(spellID)
+  if requested[spellID] ~= nil or not (C_Spell and C_Spell.RequestLoadSpellData) then return end
+  requested[spellID] = true
+  pcall(C_Spell.RequestLoadSpellData, spellID)
+end
 -- the game's own text for what an enchant does ("Permanently enchant bracers to increase Stamina by 3.")
 function X.Description(spellID)
   local d
@@ -74,12 +80,6 @@ end
 -- "+3" from the spell's own description ("…increase Agility by 3."), when the game has it loaded
 -- Remembered once seen (ns.db.enchAmount), so the ad never falls back to "Minor"/"Lesser" just
 -- because the game hasn't loaded a spell's text yet this session.
-local requested = {} -- spells whose text we asked the game for (once per session each)
-local function RequestSpell(spellID)
-  if requested[spellID] ~= nil or not (C_Spell and C_Spell.RequestLoadSpellData) then return end
-  requested[spellID] = true
-  pcall(C_Spell.RequestLoadSpellData, spellID)
-end
 local function Amount(spellID)
   local d
   if C_Spell and C_Spell.GetSpellDescription then d = C_Spell.GetSpellDescription(spellID)
@@ -505,12 +505,12 @@ function X.Channels()
   if general then out[#out + 1] = general end
   return out
 end
-function X.Channel() local c = X.Channels()[1]; if c then return c.id, c.name end end
 
 function X.Open()
   X.open = true
   X.openSkill = ns.Professions.Skill(X.LINE)
   X.nextPost = 0 -- first post right away
+  X.pending, X.roundStarted = {}, false -- (a round left half done last time starts over)
   ns.Fire("EnchantShop", true)
 end
 function X.Close()
@@ -952,7 +952,8 @@ function X.BestSource(matID, qty)
     if pe then Add({ kind = "pair", itemID = pair.id, qty = n, verb = pair.verb, each = pe * n / qty, total = pe * n, live = plive }) end
   end
   local bestDE
-  for _, g in ipairs(GreensOnAH()) do
+  -- (leather, cloth, ore… never come from disenchanting: no need to go through every green for those)
+  for _, g in ipairs((ns.Sales.FromDisenchant(matID) or pair) and GreensOnAH() or {}) do
     local units = 0
     for _, m in ipairs(g.de.mats) do units = units + m.chance * m.avg * Worth(m.id, matID) end
     if units > 0 then
@@ -961,15 +962,20 @@ function X.BestSource(matID, qty)
       if lad and (time() - (lad.time or 0)) <= 120 then price = lad.tiers and lad.tiers[1] and lad.tiers[1].price end
       if price then
         local e = price / units
-        if not bestDE or e < bestDE.each then
-          local greens = math.ceil(qty / units)
+        -- whole greens: 1 dust from a green that gives 2 still costs the whole green
+        local greens = math.ceil(qty / units)
+        local practical = greens <= X.MAX_GREENS and (g.listed == nil or g.listed >= greens)
+        local total = price * greens
+        local better = not bestDE or (practical and not bestDE.practical)
+          or (practical == bestDE.practical and (total < bestDE.total or (total == bestDE.total and e < bestDE.each)))
+        if better then
           local bonus = {}
           for _, m in ipairs(g.de.mats) do
             if Worth(m.id, matID) == 0 then bonus[#bonus + 1] = { id = m.id, n = math.floor(m.chance * m.avg * greens + 0.5) } end
           end
-          bestDE = { kind = "de", itemID = g.itemID, greens = greens, listed = g.listed, each = e, total = price * greens, price = price,
+          bestDE = { kind = "de", itemID = g.itemID, greens = greens, listed = g.listed, each = e, total = total, price = price,
             units = units, weapon = g.weapon, ilvl = g.ilvl, odds = g.de.mats, bonus = bonus,
-            practical = greens <= X.MAX_GREENS and (g.listed == nil or g.listed >= greens) }
+            practical = practical }
         end
       end
     end
@@ -980,6 +986,7 @@ function X.BestSource(matID, qty)
     local pa = a.kind ~= "de" or a.practical
     local pb = b.kind ~= "de" or b.practical
     if pa ~= pb then return pa end
+    if a.total ~= b.total then return a.total < b.total end -- what you'd really pay for this many
     return a.each < b.each
   end)
   out.best = out.options[1]
@@ -1165,7 +1172,7 @@ function X.ButtonText(spellID)
   local loc = X.PracticeLocation(slot)
   if X.pendingYes then return "Yes — replace the enchant (press again)", true end
   if X.Picking() then return "Now click the " .. X.Picking():lower() .. " (bags: B · gear: C)", false end
-  if not loc then return "Choose a " .. slot:lower() .. " to enchant", false end
+  if not loc then return "Choose your " .. slot:lower() .. " to enchant", false end
   return "Enchant " .. (loc.name or slot:lower()), true
 end
 

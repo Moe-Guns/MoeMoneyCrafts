@@ -103,6 +103,7 @@ end)
 -- Older clients print "A buyer has been found for your auction of %s." as a system message.
 local SOLD = ERR_AUCTION_SOLD_S and ("^" .. ERR_AUCTION_SOLD_S:gsub("%%s", "(.-)"):gsub("%.$", "%%.?") .. "$")
 ns.RegisterEvent("CHAT_MSG_SYSTEM", function(_, msg)
+  msg = ns.Readable(msg)
   local name = SOLD and msg and msg:match(SOLD)
   if name then OnSold(name) end
 end)

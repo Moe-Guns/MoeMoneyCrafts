@@ -22,8 +22,46 @@ function E.RecipesFor(line) Index(); return byLine[line] or {} end
 
 -- ---------------------------------------------------------------- per-refresh caches
 local matCache, makers = {}, nil
-function E.Invalidate() wipe(matCache); makers = nil end
-ns.On("DataChanged", function() E.Invalidate() end)
+E.gen = 0 -- goes up whenever a price or recipe may have changed
+E.listGen = 0 -- the same, but not for things that can't change a price or a recipe (your bags, mail, bank)
+function E.Invalidate(countsOnly)
+  wipe(matCache); makers = nil; E.gen = E.gen + 1
+  if not countsOnly then E.listGen = E.listGen + 1 end
+end
+local COUNTS_ONLY = { bags = true, mail = true, bank = true, tally = true, owned = true }
+ns.On("DataChanged", function(what) E.Invalidate(COUNTS_ONLY[what]) end)
+
+-- The recipe lists are kept until a price, a recipe, your skill or a choice changes: they were worked out again on
+-- every bag change. Never longer than KEEP_SECS, nor past the moment a live auction house price runs out (then
+-- everything goes back to the last scan). An item the game hasn't loaded yet: asked again a second later.
+E.KEEP_SECS = 20
+local kept, partial = {}, false
+local function Keep(slot, key, build)
+  local now = time()
+  key = key .. "|" .. E.listGen .. "|" .. ns.Prices.version
+  local k = kept[slot]
+  if k and k.key == key and now >= k.at and now < k.till then return k.list end
+  partial = false
+  local list = build()
+  local till = now + (partial and 1 or E.KEEP_SECS)
+  for _, l in pairs(ns.AH and ns.AH.ladders or {}) do
+    local ends = (l.time or 0) + E.LIVE_SECS + 1
+    if ends > now and ends < till then till = ends end
+  end
+  kept[slot] = { key = key, at = now, till = till, list = list, partial = partial }
+  return list
+end
+-- the game just loaded an item: lists that were waiting for one are worked out again
+function E.ItemLoaded()
+  for slot, k in pairs(kept) do if k.partial then kept[slot] = nil end end
+end
+-- what you are right now in a profession: skill, how far it can go, which specialisations you have
+local function Standing(line)
+  local p = ns.Professions.Get(line)
+  local out = { line, p and p.skill or 0, p and p.max or 0, tostring(E.HasWowheadData(line)) }
+  for _, sp in ipairs(ns.SpecData and ns.SpecData[line] or {}) do out[#out + 1] = E.HasSpell(sp.spell) and 1 or 0 end
+  return table.concat(out, ",")
+end
 
 -- which of this character's known recipes make an item (for "make it yourself" pricing)
 local function Makers()
@@ -171,6 +209,41 @@ function E.CastSeconds(spellID)
   end
   if not ms and GetSpellInfo then ms = select(4, GetSpellInfo(spellID)) end
   if ms and ms > 0 then return ms / 1000 end
+end
+
+-- seconds for one craft, with the parts its price says you make yourself (the same Buy / Make choice). nil when a time
+-- isn't known, or when it (or a part) has a cooldown: you can't make those for an hour. Returns all, just this craft
+local function SecsWithParts(spellID, depth)
+  if ns.CooldownCrafts and ns.CooldownCrafts[spellID] then return nil end
+  local own = ns.Tracker and ns.Tracker.CraftSecs and ns.Tracker.CraftSecs(spellID)
+  local data = ns.RecipeData[spellID]
+  if not (own and data) then return nil end
+  local all = own
+  for _, r in ipairs(data.reagents or {}) do
+    local _, src = E.MatCost(r.itemID, depth)
+    if src == "make" then
+      local hit = matCache[r.itemID .. ":" .. depth]
+      local spell = hit and hit.makeSpell
+      local secs = spell and SecsWithParts(spell, depth + 1)
+      if not secs then return nil end
+      all = all + secs * r.quantity / math.max(1, ns.RecipeData[spell].output.quantity or 1)
+    end
+  end
+  return all, own
+end
+-- profit if you crafted it nonstop for an hour and it all sold: { gold, secs, own, rack = crafts one rack holds when that's
+-- the limit }. A Tanning Rack lasts 15 minutes and you can place one an hour, so that's all an hour can make.
+function E.Hourly(row)
+  if not (row and row.profit) or row.noItem then return nil end
+  local secs, own = SecsWithParts(row.spellID, 0)
+  if not (secs and secs > 0) then return nil end
+  local n, rack = 3600 / secs, nil
+  local st = row.station
+  if row.perStation and st then
+    local most = row.perStation * math.max(1, 3600 / (st.cooldown or 3600))
+    if most < n then n, rack = most, row.perStation end
+  end
+  return { gold = row.profit * n, secs = secs, own = own, rack = rack }
 end
 
 -- both routes for a mat you could also craft: buy price, make price, and the recipe
@@ -342,6 +415,25 @@ function E.Row(line, spellID, skill)
   return row
 end
 
+-- craft it, or sell the mats you already have? For one craft: what the ones you own (bags, bank, mail) would sell for
+-- (after the cut, never more than buying them costs), and what crafting makes on top of that. nil when you own none.
+-- Returns sells, gain, all (you have every mat for one)
+function E.CraftOrSell(row)
+  if not (row and row.profit and row.cost) or row.noItem then return nil end
+  local sells, gain, any, all = 0, row.profit, false, true
+  for _, m in ipairs(row.mats or {}) do
+    local own = math.min(m.qty, (ns.Inventory.Have(m.itemID) or 0) + (ns.Inventory.InMail(m.itemID) or 0))
+    if own < m.qty then all = false end
+    if own > 0 then
+      any = true
+      local net = math.min(E.UnitValue(m.itemID) or 0, m.unit)
+      sells, gain = sells + own * net, gain + own * (m.unit - net)
+    end
+  end
+  if not any or sells <= 0 then return nil end
+  return sells, gain, all
+end
+
 -- Naowh's recipe/rank/trainer data is load-on-demand (NaowhForever_ProfessionsData): Naowh only loads it when its own
 -- profession window first needs it, so until then the table isn't there. Load it ourselves, once, out of combat.
 function E.NaowhData(line)
@@ -372,16 +464,6 @@ end
 function E.HasWowheadData(line)
   local data = E.NaowhData(line)
   return type(data) == "table" and type(data.recipes) == "table"
-end
-
-local function FactionSells(list)
-  if type(list) ~= "table" then return false end
-  local me = (UnitFactionGroup("player") or ""):sub(1, 1) -- "A" or "H"
-  for _, v in ipairs(list) do
-    local side = type(v) == "table" and (v[3] and type(v[3]) == "string" and v[3] or v[2]) or nil
-    if type(side) == "string" and side:find(me, 1, true) then return true end
-  end
-  return false
 end
 
 local function ZoneName(mapID)
@@ -714,6 +796,10 @@ local function BindsOnPickup(itemID)
   return bind == 1
 end
 function E.Browse(line, mode, src, sort)
+  local key = table.concat({ Standing(line), tostring(mode), tostring(src), tostring(sort) }, "|")
+  return Keep("browse", key, function() return E.BuildBrowse(line, mode, src, sort) end)
+end
+function E.BuildBrowse(line, mode, src, sort)
   local skill = ns.Professions.Skill(line) or 0
   local out = { hidden = 0 }
   for _, spellID in ipairs(E.RecipesFor(line)) do
@@ -731,6 +817,7 @@ function E.Browse(line, mode, src, sort)
         local okSrc = (src == nil or src == "any") or (BROWSE_SRC[src] and BROWSE_SRC[src][learn.source or "unknown"])
         if (mode ~= "now" or now) and okSrc then
           local r = E.Row(line, spellID, skill)
+          if r.itemID and not ns.GetItemInfo(r.itemID) then partial = true end
           r.learn, r.minSkill, r.spec, r.learnNow = learn, need, spec, now
           out[#out + 1] = r
         end
@@ -1368,6 +1455,7 @@ function E.SpecFromItem(line, itemID)
       if C_Item and C_Item.RequestLoadItemDataByID then pcall(C_Item.RequestLoadItemDataByID, itemID) end
     end
     if ns.UI then ns.UI.waitingForItems = true end
+    partial = true
     return nil
   end
   local ok, data = pcall(C_TooltipInfo.GetItemByID, itemID)
@@ -1489,6 +1577,12 @@ function E.SpecNextBuy(plan)
 end
 
 function E.Lists(line)
+  if ns.Professions.trainer then return E.BuildLists(line) end -- at a trainer: what's taught changes as you buy
+  local db = ns.db or {}
+  local key = table.concat({ Standing(line), tostring(db.skillSort), tostring(db.profitSort) }, "|")
+  return Keep(line, key, function() return E.BuildLists(line) end)
+end
+function E.BuildLists(line)
   local skill = ns.Professions.Skill(line) or 0
   local out = { line = line, skill = skill, scanned = ns.Professions.Scanned(line),
     trainerSeen = ns.db.trainer[line] ~= nil or E.HasWowheadData(line), skillups = {}, maxprofit = {}, toget = {}, slow = {},
@@ -1496,6 +1590,7 @@ function E.Lists(line)
   local known, unknown, posted = {}, {}, {}
   for _, spellID in ipairs(E.RecipesFor(line)) do
     local row = E.Row(line, spellID, skill)
+    if row.itemID and not ns.GetItemInfo(row.itemID) then partial = true end -- (its sales are looked up by name)
     if row.sale and row.sale.failed > 0 then posted[#posted + 1] = row end
     if row.known then
       if row.color ~= E.RED then known[#known + 1] = row end
@@ -1524,10 +1619,11 @@ function E.Lists(line)
     end
   end
 
--- Profit tab (colors ignored), two views:
+  -- Profit tab (colors ignored), three views:
   --   Highest profit: everything you know that makes money, most profit per craft first
+  --   Gold per hour: the same recipes, by profit for the time they take (E.Hourly); no known time or a cooldown = left out
   --   Top movers: your proven sellers (3+ sold and half of what you posted, or 20+ sold), the ones that have
-  --   made you the most gold first — even when today's margin is thin or under (prices swing: they're your
+  --   earned you the most first (after the cut and mats) — even when today's margin is thin or under (prices swing: they're your
   --   earners, so they stay findable; the profit shows red when it's under right now)
   local profitable, movers = {}, {}
   for _, r in ipairs(known) do
@@ -1535,8 +1631,11 @@ function E.Lists(line)
     if r.profit and E.IsMover(r.sale) then movers[#movers + 1] = r end
   end
   local function ByProfitEach(a, b) return a.profit > b.profit end
+  local earned = {}
+  for _, r in ipairs(movers) do earned[r] = ns.Tooltip.Earned(r) or -math.huge end
   local function ByEarned(a, b)
-    local ea, eb = a.sale.soldValue or 0, b.sale.soldValue or 0
+    -- (what's left after the cut and the mats, the number on the row: Living Shoulders brought in 167g, 17g of it earned)
+    local ea, eb = earned[a], earned[b]
     if ea ~= eb then return ea > eb end
     return a.profit > b.profit
   end
@@ -1546,6 +1645,19 @@ function E.Lists(line)
   for i = 1, math.min(ns.TOP_N, #movers) do out.movers[i] = movers[i] end
   out.profitSort = ns.db and ns.db.profitSort or "movers"
   out.maxprofit = out.profitSort == "highest" and out.highest or out.movers
+  if out.profitSort == "hour" then
+    local timed = {}
+    for _, r in ipairs(profitable) do
+      r.hourly = E.Hourly(r)
+      if r.hourly then timed[#timed + 1] = r end
+    end
+    table.sort(timed, function(a, b)
+      if a.hourly.gold ~= b.hourly.gold then return a.hourly.gold > b.hourly.gold end
+      return a.spellID < b.spellID
+    end)
+    out.maxprofit = {}
+    for i = 1, math.min(ns.TOP_N, #timed) do out.maxprofit[i] = timed[i] end
+  end
 
   -- Recipes to get: learnable now, confirmed source, and better than what you have
   local profitBar = (#out.highest >= ns.TOP_N) and out.highest[ns.TOP_N].profit or 0
@@ -1710,7 +1822,9 @@ function E.Plan(row, qty, ladders, inv)
     local used = math.min(have, need) + fromMail -- bought and waiting in the mailbox is spent too
     -- what you just bought on the AH is priced at what you paid; the rest of what you own at the usual price
     local paidQty, paidUnit = ns.Inventory.Paid(m.itemID)
+    if inv.spend and paidQty then paidQty = cached.paidLeft or paidQty end -- (an earlier line of the box used some of them)
     local atPaid = paidQty and math.min(used, paidQty) or 0
+    if inv.spend and paidQty then cached.paidLeft = paidQty - atPaid end
     local ownedCost = (paidUnit or 0) * atPaid + (m.unit or 0) * (used - atPaid)
     mat.paidQty, mat.paidUnit = atPaid > 0 and atPaid or nil, paidUnit
     local ladder = ladders[m.itemID]

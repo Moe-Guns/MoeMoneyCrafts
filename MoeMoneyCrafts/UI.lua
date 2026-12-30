@@ -2,7 +2,6 @@
 local _, ns = ...
 local UI = {}
 ns.UI = UI
-UI.SKILLBAR_W = 180
 
 -- ---------------------------------------------------------------- look
 local C = {
@@ -80,17 +79,25 @@ local function Button(parent, w, h, label, size)
   return b
 end
 
+-- where the main window's tooltips open. Across the bottom of the screen (UI.bottom) there's no room below or beside:
+-- there they stand on top of the box, over what you point at. Anywhere else: as asked (anchor)
+function UI.Tip(owner, anchor)
+  local win, p = UI.bottom and _G.MoeMoneyCraftsFrame, owner
+  while win and p and p ~= win do p = p:GetParent() end
+  local left = win and p and owner:GetLeft()
+  if not left then GameTooltip:SetOwner(owner, anchor) return end
+  GameTooltip:SetOwner(owner, "ANCHOR_NONE")
+  GameTooltip:ClearAllPoints()
+  local sc = GameTooltip:GetEffectiveScale() or 1
+  GameTooltip:SetPoint("BOTTOMLEFT", UIParent, "BOTTOMLEFT", left * (owner:GetEffectiveScale() or 1) / sc, ((win:GetTop() or 0) * (win:GetEffectiveScale() or 1) + 4) / sc)
+end
+
 local function Money(c) return ns.FormatMoney(c) end
 -- "needs Tanning Rack" — and, for a rack, what one rack holds and its share per craft
-function UI.StationTag(row)
-  local st = row and row.station
-  if not st then return "" end
-  return "|cfff5cc55needs " .. st.name .. "|r  ·  "
-end
 function UI.StationLines(tt, row)
   local st = row and row.station
   if not st then return end
-  tt:AddLine("Needs a " .. st.name .. " nearby to craft.", 0.96, 0.8, 0.33, true)
+  tt:AddLine("Needs " .. ns.A(st.name) .. " nearby to craft.", 0.96, 0.8, 0.33, true)
   if st.window and row.perStation then
     tt:AddLine("One rack lasts " .. math.floor(st.window / 60) .. " min: good for up to " .. row.perStation .. " of these"
       .. (row.stationGuess and " (cast time estimated)" or "") .. ". It's used up when placed; camp items share a "
@@ -123,11 +130,68 @@ function UI.CraftTime(spellID)
   return math.floor(secs / 60) .. "m" .. (secs % 60 > 0 and (" " .. secs % 60 .. "s") or "")
 end
 
-local function SaleBracket(sale)
-  if not sale then return "|cffa8acb4new|r", "no sales yet — make 5 to test the market" end
-  local col = sale.status == "proven" and "66d17a" or (sale.status == "slow" and "eb6161" or "b5b9c2")
-  return string.format("|cff%ssold %s of %s|r", col, ns.ShortNum(sale.sold), ns.ShortNum(sale.sold + sale.failed)),
-    sale.status == "proven" and "sells" or (sale.status == "slow" and "not moving" or "mixed — make a few to test the market")
+-- "95% sold on AH" (S.Fate), green when making it pays right now and red when it doesn't, + a word on how it sells
+-- (a recipe that costs more than it brings in is never told to "make 5 to test the market")
+local function SaleBracket(row)
+  local sale, loses = row.sale, (row.profit or 0) <= 0
+  local f = ns.Sales.Fate(row.itemID, sale)
+  local text = "|cff" .. (not f.pct and "a8acb4" or (loses and "eb6161" or "66d17a")) .. f.text .. "|r"
+  if not sale then return text, loses and "no sales yet" or "no sales yet — make 5 to test the market" end
+  return text,
+    sale.status == "proven" and "sells" or (sale.status == "slow" and "slow seller" or (loses and "mixed" or "mixed — make a few to test the market"))
+end
+
+-- ---------------------------------------------------------------- gold on its way
+-- "Incoming 267g · 235 auctions": what you get if everything you have listed sells (S.Incoming); hover for the
+-- profit in it and your gold now. Same line at the top of the main window and of "Which profession pays now".
+local function BigMoney(c) -- whole gold from 10g up: the silver only makes it longer
+  return c and math.abs(c) >= 100000 and (math.floor(c / 10000 + 0.5) .. "g") or ns.FormatMoney(c, true)
+end
+function UI.HourText(row) return BigMoney(row.hourly.gold) end -- the card and its hover
+local function Auctions(n) return ns.ShortNum(n) .. (n == 1 and " auction" or " auctions") end
+local function IncomingLine(parent)
+  local b = CreateFrame("Button", nil, parent)
+  b:SetHeight(18)
+  b.short = false -- (the bottom box: no auction count, the hover has it)
+  b.text = Text(b, 13, C.text)
+  b.text:SetPoint("LEFT")
+  function b:Update()
+    local ok, inc = pcall(ns.Sales.Incoming)
+    if not ok then ns.Report("incoming", inc, true); self:Hide() return end
+    if inc.net > 0 then
+      self.text:SetText("Incoming |cffe2b54a" .. BigMoney(inc.net) .. "|r" .. (inc.auctions and not self.short and ("  |cff9a9da4· " .. Auctions(inc.auctions) .. "|r") or ""))
+    else
+      self.text:SetText(self.short and "|cff9a9da4Nothing listed|r" or "|cff9a9da4Nothing listed on the AH|r")
+    end
+    self:SetWidth(math.max(60, self.text:GetStringWidth() or 0))
+    self:Show()
+  end
+  b:SetScript("OnEnter", function(self)
+    UI.Tip(self, "ANCHOR_BOTTOM")
+    local ok, inc = pcall(ns.Sales.Incoming, true)
+    if not ok then ns.Report("incoming", inc, true) return end
+    local Y = { 0.89, 0.71, 0.29 }
+    GameTooltip:AddLine("If everything listed sells", Y[1], Y[2], Y[3])
+    GameTooltip:AddDoubleLine("You get, after the 5% cut", BigMoney(inc.net), 1, 1, 1, Y[1], Y[2], Y[3])
+    if inc.profit then
+      local up = inc.profit >= 0
+      GameTooltip:AddDoubleLine("Profit in that, after mats", "about " .. (up and "+" or "") .. BigMoney(inc.profit), 1, 1, 1, up and 0.4 or 0.92, up and 0.82 or 0.38, up and 0.48 or 0.38)
+      if inc.unpriced > 0 then GameTooltip:AddLine("  " .. ns.ShortNum(inc.unpriced) .. " of them left out: their mats aren't all priced", 0.6, 0.6, 0.6) end
+    end
+    GameTooltip:AddLine(" ")
+    GameTooltip:AddDoubleLine("Gold you have now, all characters", BigMoney(inc.have), 1, 1, 1, 1, 1, 1)
+    GameTooltip:AddDoubleLine("With everything sold", BigMoney(inc.have + inc.net), 1, 1, 1, Y[1], Y[2], Y[3])
+    if #inc.chars > 0 then GameTooltip:AddLine(" ") end
+    for _, c in ipairs(inc.chars) do
+      GameTooltip:AddDoubleLine((c.name or "?") .. "  |cff9a9da4" .. (c.auctions and (Auctions(c.auctions) .. " · ") or "") .. "seen " .. ns.FormatAgo(c.at and time() - c.at) .. "|r",
+        BigMoney(c.net), 1, 1, 1, 1, 1, 1)
+    end
+    GameTooltip:AddLine(" ")
+    GameTooltip:AddLine("At the prices you listed them for; undercut and reposted lower, it's less. Each character is as it was when it last opened the auction house. Profit is for what you craft, with mats at today's prices. Gold waiting in the mailbox isn't in it.", 0.6, 0.6, 0.6, true)
+    GameTooltip:Show()
+  end)
+  b:SetScript("OnLeave", function() GameTooltip:Hide() end)
+  return b
 end
 
 -- ---------------------------------------------------------------- state
@@ -146,10 +210,21 @@ local function SaveWindow()
 end
 
 -- item tooltip inside our own windows, without the add-on's own tooltip block (already on screen)
-function UI.SetItemQuiet(itemID)
+-- best = add just the one big line: sell on the AH, vendor, disenchant or craft it
+function UI.SetItemQuiet(itemID, best)
   if ns.Tooltip then ns.Tooltip.suppress = true end
   GameTooltip:SetItemByID(itemID)
-  if ns.Tooltip then ns.Tooltip.suppress = false end
+  if ns.Tooltip then ns.Tooltip.suppress = false; ns.Tooltip.waiting = nil end
+  if best and ns.Tooltip and ns.db.tooltip ~= false then
+    ns.Tooltip.Await(GameTooltip, itemID, true)
+    local spellID, line = ns.Tooltip.PickRecipe(itemID)
+    local ok, err = pcall(function()
+      local row = spellID and ns.Engine.Row(line, spellID, ns.Professions.Skill(line) or 0)
+      if row and not ns.Tooltip.AsItem(row) then ns.Tooltip.BestMade(GameTooltip, row)
+      else ns.Tooltip.BestUse(GameTooltip, itemID, ns.Sales.Disenchant(itemID), nil, false, nil, true) end
+    end)
+    if not ok then ns.Report("tooltip", err, true) end
+  end
 end
 
 -- ---------------------------------------------------------------- shift-click: paste a name / link
@@ -347,7 +422,7 @@ local function BuildMain()
   main:SetMovable(true)
   main:EnableMouse(true)
   main:RegisterForDrag("LeftButton")
-  main:SetScript("OnDragStart", function(self) if not UI.docked and not UI.atTrainer then self:StartMoving() end end)
+  main:SetScript("OnDragStart", function(self) if not UI.docked and not UI.atTrainer and not InCombatLockdown() then self:StartMoving() end end)
   main:SetScript("OnDragStop", function(self) self:StopMovingOrSizing(); if not UI.docked then SaveWindow() end end)
   Paint(main, C.bg, C.border)
   local pos = ns.db.window
@@ -372,32 +447,25 @@ local function BuildMain()
     if Busy("close", function() main:Hide() end) then ns.Print("The window closes as soon as combat ends.") return end
     main:Hide()
   end)
-  -- text size: Normal / Large / Extra large (same as /mmc size)
-  local size = Button(main, 38, 26, "Aa", 14)
-  size:SetPoint("RIGHT", close, "LEFT", -6, 0)
-  size:SetScript("OnClick", function() ns.SetSize() end)
-  size:SetScript("OnEnter", function(self)
-    GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
-    GameTooltip:AddLine("Text size: " .. ns.SIZE_NAMES[ns.db.size or "normal"])
-    GameTooltip:AddLine("Click for Normal › Large › Extra large.", 1, 1, 1)
-    GameTooltip:Show()
-  end)
-  size:SetScript("OnLeave", function() GameTooltip:Hide() end)
-  main.sizeButton = size
+  main.title, main.close = title, close
+  -- Menu: Suit Up, Cooldowns, Batches, text size, where the recipes sit (UI.RefreshMenu fills it in)
+  UI.BuildMenu(main, close)
   -- gold tally: "Week +12g 30s" (up or down on the AH, from Journalator); click = Journalator's full report
   local gold = Button(main, 150, 26, "Gold", 13)
-  gold:SetPoint("RIGHT", size, "LEFT", -6, 0)
+  gold:SetPoint("RIGHT", main.menuBtn, "LEFT", -6, 0)
   gold:SetScript("OnClick", function()
     if SlashCmdList and SlashCmdList.Journalator then SlashCmdList.Journalator("")
     else ns.Print("The gold report comes from Journalator — install it to see gold by day, month and item.") end
   end)
   gold:SetScript("OnEnter", function(self)
-    GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+    UI.Tip(self, "ANCHOR_BOTTOM")
     GameTooltip:AddLine("Crafting profit")
     GameTooltip:AddLine("All your characters on this realm: what you crafted and sold (AH after the 5% cut, and vendors), plus enchanting customers, minus crafting mats you bought (AH and vendors), minus deposits lost on crafted items.", 1, 1, 1, true)
     for _, p in ipairs({ { 1, "Last 24 hours" }, { 7, "Last 7 days" }, { 30, "Last 30 days" } }) do
-      local t = ns.Sales.Tally(p[1])
-      if t then
+      local t, reading = ns.Sales.Tally(p[1])
+      if reading then
+        if p[1] == 1 then GameTooltip:AddLine(" "); GameTooltip:AddLine("Still reading your sales. This takes a few seconds after you log in.", 0.96, 0.8, 0.33, true) end
+      elseif t then
         GameTooltip:AddLine(" ")
         local c = t.net >= 0 and { 0.4, 0.82, 0.48 } or { 0.92, 0.38, 0.38 }
         GameTooltip:AddDoubleLine(p[2], SignedMoney(t.net), 0.89, 0.71, 0.29, c[1], c[2], c[3])
@@ -417,30 +485,16 @@ local function BuildMain()
   end)
   gold:SetScript("OnLeave", function() GameTooltip:Hide() end)
   main.goldButton = gold
-  -- Suit Up: gear a friend (its own window, apart from the money tabs)
-  local suitBtn = Button(main, 84, 22, "Suit Up", 12)
-  suitBtn:SetPoint("TOPRIGHT", -16, -40)
-  suitBtn:SetScript("OnClick", function() UI.ToggleSuit() end)
-  suitBtn:SetScript("OnEnter", function(self)
-    GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
-    GameTooltip:AddLine("Suit Up")
-    GameTooltip:AddLine("The best armor your characters can craft for a friend: type their level, pick their class and what they want most.", 1, 1, 1, true)
-    GameTooltip:Show()
-  end)
-  suitBtn:SetScript("OnLeave", function() GameTooltip:Hide() end)
-  main.suitButton = suitBtn
-  -- Cooldowns: transmutes, Mooncloth, the Salt Shaker — ready when, on which character
-  local cdBtn = Button(main, 84, 22, "Cooldowns", 12)
-  cdBtn:SetPoint("RIGHT", suitBtn, "LEFT", -6, 0)
-  cdBtn:SetScript("OnClick", function() if ns.Cooldowns then ns.Cooldowns.Toggle() end end)
-  cdBtn:SetScript("OnEnter", function(self)
-    GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
-    GameTooltip:AddLine("Cooldowns")
-    GameTooltip:AddLine("Transmutes, Mooncloth and the Salt Shaker on all your characters: when each is ready again, and what one use makes. Also /mmc cd.", 1, 1, 1, true)
-    GameTooltip:Show()
-  end)
-  cdBtn:SetScript("OnLeave", function() GameTooltip:Hide() end)
-  main.cdButton = cdBtn
+  -- what you've crafted and still have, and what to make more of (Stock.lua)
+  local stock = Button(main, 64, 22, "Stock", 12)
+  stock:SetScript("OnClick", function() GameTooltip:Hide(); ns.StockWindow.Toggle() end)
+  stock:SetScript("OnEnter", function(self) ns.StockWindow.ButtonTip(self) end)
+  stock:SetScript("OnLeave", function() GameTooltip:Hide() end)
+  stock:SetPoint("TOPRIGHT", -182, -42)
+  main.stockButton = stock
+  -- gold on its way, under the buttons and right of the profession icons
+  main.incoming = IncomingLine(main)
+  main.incoming:SetPoint("TOPRIGHT", -16, -70)
 
   -- profession icons
   main.profButtons = {}
@@ -454,7 +508,7 @@ local function BuildMain()
     b:SetPoint("TOPLEFT", 16 + (i - 1) * 40, -56)
     b:SetScript("OnClick", function(self) state.line = self.line; state.row = nil; UI.Refresh(); SaveWindow() end)
     b:SetScript("OnEnter", function(self)
-      GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+      UI.Tip(self, "ANCHOR_BOTTOM")
       GameTooltip:AddLine(self.prof.name)
       GameTooltip:AddLine(string.format("Skill %d / %d", self.prof.skill, self.prof.max), 1, 1, 1)
       GameTooltip:Show()
@@ -463,22 +517,12 @@ local function BuildMain()
     b:Hide()
     main.profButtons[i] = b
   end
-  main.profLabel = Text(main, 15, C.text)
-  main.profLabel:SetPoint("TOPRIGHT", -16, -66)
-  main.profLabel:SetJustifyH("RIGHT")
-  -- a thin skill bar under it, and the next milestone beside it (train the next rank / choose a specialization)
-  local bar = CreateFrame("Frame", nil, main)
-  bar:SetSize(UI.SKILLBAR_W, 4)
-  bar:SetPoint("TOPRIGHT", -16, -86)
-  bar.bg = bar:CreateTexture(nil, "BACKGROUND")
-  bar.bg:SetAllPoints(); bar.bg:SetColorTexture(unpack(C.border))
-  bar.fill = bar:CreateTexture(nil, "ARTWORK")
-  bar.fill:SetPoint("TOPLEFT"); bar.fill:SetPoint("BOTTOMLEFT")
-  bar:Hide()
-  main.skillBar = bar
-  -- on the Suit Up row: the profession icons take the row below, and a chip there sat on top of them
+  -- (no skill number or bar here: the crafting window beside it shows it, and so does hovering the icon — Moe, 2026-12-28)
+  -- the next milestone: train the next rank / choose a specialization
+  -- on the row under the buttons: the profession icons take the row below, and a chip there sat on top of them
+  -- (the bottom box has no room for it: there it's a line in the menu)
   local chip = Button(main, 160, 22, "", 11)
-  chip:SetPoint("RIGHT", main.cdButton, "LEFT", -6, 0)
+  chip:SetPoint("TOPRIGHT", -16, -42)
   chip:SetScript("OnClick", function(self) UI.MilestoneClicked(self) end)
   chip:SetScript("OnEnter", function(self) self:SetBackdropBorderColor(unpack(C.accent)); UI.MilestoneTooltip(self) end)
   chip:SetScript("OnLeave", function(self) self:SetBackdropBorderColor(unpack(self.borderColor or C.border)); GameTooltip:Hide() end)
@@ -504,9 +548,13 @@ local function BuildMain()
     b.line:SetColorTexture(unpack(C.accent))
     b.line:SetPoint("BOTTOMLEFT", 6, 0); b.line:SetPoint("BOTTOMRIGHT", -6, 0); b.line:SetHeight(2)
     b:SetScript("OnClick", function(self) state.tab = self.key; UI.Refresh(); SaveWindow() end)
+    b:SetScript("OnEnter", function(self) if self.key == state.tab then UI.NoteTip(self, self.label:GetText()) end end)
+    b:SetScript("OnLeave", function() GameTooltip:Hide() end)
     main.tabs[#main.tabs + 1] = b
   end
+  main.note = false -- the gray line about this list (the bottom box shows it on hover: UI.NoteTip)
   local sep = main:CreateTexture(nil, "ARTWORK")
+  main.sep = sep
   sep:SetColorTexture(unpack(C.border))
   sep:SetPoint("TOPLEFT", 14, -129); sep:SetPoint("TOPRIGHT", -14, -129); sep:SetHeight(1)
 
@@ -532,7 +580,7 @@ local function BuildMain()
   main.undercut.text = Text(main.undercut, 12, C.bad)
   main.undercut.text:SetPoint("LEFT")
   main.undercut:SetScript("OnEnter", function(self)
-    GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+    UI.Tip(self, "ANCHOR_BOTTOM")
     GameTooltip:AddLine("Undercut — someone's cheaper than you (all your characters)")
     for _, u in ipairs(self.list or {}) do
       GameTooltip:AddDoubleLine(ItemName(u.itemID) .. (u.qty > 1 and (" ×" .. u.qty) or "") .. "  |cff9a9da4" .. table.concat(u.who or {}, ", ") .. "|r",
@@ -554,12 +602,12 @@ local function BuildMain()
   main.hint:SetPoint("TOPRIGHT", -14, -124)
   main.hint:SetWordWrap(true)
 
-  -- order switch (Skill-ups: surest / most profit · Profit: top movers / highest profit) + a one-line note
+  -- order switch (Skill-ups: surest / most profit · Profit: top movers / highest profit / gold per hour) + a one-line note
   main.switch = CreateFrame("Frame", nil, main)
   main.switch:SetSize(W - 28, 28)
   main.switch.buttons = {}
-  for i, opt in ipairs({ { "surest", "Surest skill-up" }, { "profit", "Most profit" } }) do
-    local b = Button(main.switch, (W - 28) / 2, 28, opt[2], 13)
+  for i, opt in ipairs({ { "surest", "Surest skill-up" }, { "profit", "Most profit" }, { "hour", "Gold per hour" } }) do
+    local b = Button(main.switch, (W - 28) / 2, 28, opt[2], 13) -- (Refresh sizes them: two or three side by side)
     b:SetPoint("LEFT", (i - 1) * (W - 28) / 2, 0)
     b.key = opt[1]
     b:SetScript("OnClick", function(self)
@@ -569,6 +617,15 @@ local function BuildMain()
       else ns.db.skillSort = self.key end
       UI.Refresh()
     end)
+    b:HookScript("OnEnter", function(self)
+      if self.key ~= "hour" then UI.NoteTip(self, self.label:GetText()) return end
+      UI.Tip(self, "ANCHOR_BOTTOM")
+      GameTooltip:AddLine("Gold per hour", 0.89, 0.71, 0.29)
+      GameTooltip:AddLine("If you crafted it nonstop for an hour and it all sold. Making its parts counts; buying mats and posting doesn't.", 1, 1, 1, true)
+      GameTooltip:AddLine("Left out: crafts with a cooldown, or no known craft time.", 0.7, 0.7, 0.7, true)
+      GameTooltip:Show()
+    end)
+    b:HookScript("OnLeave", function() GameTooltip:Hide() end)
     main.switch.buttons[i] = b
   end
   main.switchNote = Text(main, 12, C.dim)
@@ -708,7 +765,8 @@ local function BuildMain()
   main.scroll:EnableMouseWheel(true)
   main.scroll:SetScript("OnMouseWheel", function(self, delta)
     local max = math.max(0, main.content:GetHeight() - self:GetHeight())
-    self:SetVerticalScroll(ns.Clamp(self:GetVerticalScroll() - delta * 50 * 2, 0, max))
+    -- (the bottom box shows three lines of cards: one line per notch)
+    self:SetVerticalScroll(ns.Clamp(self:GetVerticalScroll() - delta * (UI.bottom and 66 or 100), 0, max))
     UI.UpdateThumb()
   end)
   main.thumb = main:CreateTexture(nil, "OVERLAY")
@@ -834,7 +892,7 @@ local function BuildMain()
         local _, active = ns.Tracker.Batch()
         GameTooltip:AddLine("Add to the batch")
         GameTooltip:AddLine(active and "Adds it to what you're making now — its mats join the one shopping list."
-          or "Pick a few, then Start at the bottom: one box, one shopping list, buy everything at once. Change counts in the box.", 1, 1, 1, true)
+          or "Pick a few, then Start batch: one box, one shopping list, buy everything at once. Change counts in the box.", 1, 1, 1, true)
       end
       GameTooltip:Show()
     end)
@@ -899,14 +957,9 @@ local function BuildMain()
   main.empty:SetWidth(W - 60)
   main.empty:SetWordWrap(true)
 
-  -- Batches: the record of your last batches (and the way back to one closed early)
-  main.histBtn = Button(main, 76, 20, "Batches", 11)
-  main.histBtn:SetPoint("BOTTOMRIGHT", -12, 6)
-  main.histBtn:SetScript("OnClick", function() if ns.History then ns.History.Toggle() end end)
   main.footer = Text(main, 11, C.dim)
   main.footer:SetPoint("BOTTOMLEFT", 14, 10)
-  main.footer:SetPoint("BOTTOMRIGHT", main.histBtn, "BOTTOMLEFT", -8, 4)
-
+  main.footer:SetPoint("BOTTOMRIGHT", -14, 10)
 
   -- batch bar: what you've picked with + Batch, Clear, and Start (or back to the box you're making)
   local bar = CreateFrame("Frame", nil, main, "BackdropTemplate")
@@ -946,6 +999,256 @@ local function BuildMain()
   bar.textBtn:SetScript("OnLeave", function() GameTooltip:Hide() end)
   bar:Hide()
   main.batchBar = bar
+  UI.bottom = false -- (built in its side shape; UI.SetShape changes it)
+end
+
+-- ---------------------------------------------------------------- the menu
+-- One button for what you use now and then, so the header stays clean (Moe, 2026-12-28)
+function UI.BuildMenu(win, close)
+  local btn = Button(win, 66, 26, "Menu", 13)
+  btn:SetPoint("RIGHT", close, "LEFT", -6, 0)
+  btn:SetScript("OnClick", function() UI.ToggleMenu() end)
+  win.menuBtn = btn
+  local menu = CreateFrame("Frame", nil, win, "BackdropTemplate")
+  menu:SetFrameStrata("DIALOG")
+  menu:SetClampedToScreen(true)
+  menu:EnableMouse(true)
+  menu:SetWidth(200)
+  Paint(menu, C.bg, C.accent)
+  menu:Hide()
+  win.menu = menu
+  menu.rows = {}
+  -- keep: it stays open after a click (text size: click until it looks right)
+  local function Row(label, run, tip, keep)
+    local b = Button(menu, 188, 26, label, 13)
+    b.label:ClearAllPoints(); b.label:SetPoint("LEFT", 10, 0); b.label:SetPoint("RIGHT", -8, 0); b.label:SetJustifyH("LEFT")
+    b:SetScript("OnClick", function(self)
+      if not keep then menu:Hide(); GameTooltip:Hide() end
+      run(self)
+      if keep then UI.RefreshMenu() end
+    end)
+    b:HookScript("OnEnter", function(self) tip(self) end)
+    b:HookScript("OnLeave", function() GameTooltip:Hide() end)
+    menu.rows[#menu.rows + 1] = b
+    return b
+  end
+  local function Tip(self, title, text)
+    GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+    GameTooltip:AddLine(title)
+    GameTooltip:AddLine(text, 1, 1, 1, true)
+    GameTooltip:Show()
+  end
+  -- the next rank / specialization: only in the bottom box (beside the crafting window it has its own button)
+  win.nextButton = Row("", function() UI.MilestoneClicked(win.milestone) end, function(self) UI.MilestoneTooltip(win.milestone, self) end)
+  win.suitButton = Row("Suit Up", function() UI.ToggleSuit() end, function(self)
+    Tip(self, "Suit Up", "The best armor your characters can craft for a friend: type their level, pick their class and what they want most.")
+  end)
+  win.cdButton = Row("Cooldowns", function() if ns.Cooldowns then ns.Cooldowns.Toggle() end end, function(self)
+    Tip(self, "Cooldowns", "Transmutes, Mooncloth and the Salt Shaker on all your characters: when each is ready again, and what one use makes. Also /mmc cd.")
+  end)
+  -- the record of your last batches (and the way back to one closed early)
+  win.histBtn = Row("Batches", function() if ns.History then ns.History.Toggle() end end, function(self)
+    Tip(self, "Batches", "Your last batches, and the way back to one you closed before it was finished.")
+  end)
+  win.sizeButton = Row("Text size", function() ns.SetSize() end, function(self)
+    Tip(self, "Text size", "Click for Normal › Large › Extra large.")
+  end, true)
+  win.boxButton = Row("Recipes", function() UI.ToggleBox() end, function(self)
+    Tip(self, "Where the recipes sit", "While your crafting window is open: in a box at the bottom of the screen, or beside the crafting window. Click to switch.")
+  end)
+  win.moveButton = Row("Move this box", function() UI.MoveBox(true) end, function(self)
+    Tip(self, "Move this box", "Drag it where you want it. It stays there until you move it again.")
+  end)
+  win:HookScript("OnHide", function() menu:Hide() end)
+end
+
+function UI.RefreshMenu()
+  local menu = main and main.menu
+  if not menu then return end
+  local chip = main.milestone
+  local nextUp = UI.bottom and (chip.offer or chip.rank) and chip.label:GetText()
+  main.nextButton:SetLabel(nextUp or "")
+  main.sizeButton:SetLabel("Text size: " .. ns.SIZE_NAMES[ns.db.size or "normal"])
+  main.boxButton:SetLabel("Recipes: " .. (ns.db.box == false and "beside" or "bottom"))
+  local y = -6
+  for _, b in ipairs(menu.rows) do
+    local on = true
+    if b == main.nextButton then on = nextUp and true or false
+    elseif b == main.moveButton then on = UI.bottom end
+    b:SetShown(on)
+    if on then b:ClearAllPoints(); b:SetPoint("TOPLEFT", 6, y); y = y - 28 end
+  end
+  menu:SetHeight(4 - y)
+  menu:ClearAllPoints()
+  if UI.bottom then menu:SetPoint("BOTTOMRIGHT", main.menuBtn, "TOPRIGHT", 0, 4)
+  else menu:SetPoint("TOPRIGHT", main.menuBtn, "BOTTOMRIGHT", 0, -4) end
+end
+function UI.ToggleMenu()
+  local menu = main and main.menu
+  if not menu then return end
+  if menu:IsShown() then menu:Hide() return end
+  UI.RefreshMenu()
+  menu:Show()
+end
+
+-- the gray line about this list, on hover (only in the bottom box; the side window prints it)
+function UI.NoteTip(owner, title)
+  if not (UI.bottom and main.note) then return end
+  UI.Tip(owner, "ANCHOR_BOTTOM")
+  GameTooltip:AddLine(title or "", 0.89, 0.71, 0.29)
+  GameTooltip:AddLine(main.note, 1, 1, 1, true)
+  GameTooltip:Show()
+end
+
+-- ---------------------------------------------------------------- two shapes, one window
+-- While the crafting window is open the same window is a box across the bottom of the screen (Moe, 2026-12-28), or
+-- (menu › Recipes: beside) the tall list beside it. Same buttons, same cards, same numbers: only their places change.
+-- Enchanting's Shop and Level up need the height, so they always use the tall one.
+-- Three lines of cards, two side by side (Moe, 2026-12-29).
+local BOX = { W = 1124, H = 238, X = 182, CARD = 464, GAP = 6, TOP = -36 }
+UI.BOX = BOX
+function UI.WantBottom()
+  return UI.docked and ns.db.box ~= false and state.tab ~= "shop" and state.tab ~= "levelup"
+end
+local function ScreenSize()
+  local w, h = UIParent:GetWidth() or 0, UIParent:GetHeight() or 0
+  return w >= 800 and w or 1365, h >= 400 and h or 768
+end
+-- the box is wide: bigger text never makes it wider than the screen
+function UI.WindowScale()
+  if not UI.bottom then return ns.Scale() end
+  return math.min(ns.Scale(), (ScreenSize() - 16) / BOX.W)
+end
+
+function UI.SetShape()
+  local b = UI.WantBottom() and true or false
+  if UI.bottom == b then return end
+  UI.bottom = b
+  UI.dockKey = nil
+  main.menu:Hide()
+  UI.MoveBox(false)
+  main:SetScale(UI.WindowScale())
+  -- in front of everything on screen, like the batch across the top (Moe, 2026-12-28)
+  if b then UI.sideLevel = main:GetFrameLevel() end
+  main:SetFrameLevel(b and ns.Tracker.TOP_LEVEL or UI.sideLevel or 1)
+  main.menu:SetFrameStrata("DIALOG")
+  local function At(f, ...) f:ClearAllPoints(); f:SetPoint(...) end
+
+  main.title:SetFont(FONT, b and 14 or 17, "")
+  At(main.title, "TOPLEFT", b and 8 or 16, b and -7 or -14)
+  main.scan:SetFont(FONT, b and 11 or 12, "")
+  main.scan:SetWidth(b and BOX.X - 14 or 0)
+  main.close:SetSize(b and 22 or 26, b and 22 or 26)
+  At(main.close, "TOPRIGHT", b and -6 or -10, b and -6 or -10)
+  main.menuBtn:SetSize(b and 58 or 66, b and 24 or 26)
+  main.goldButton:SetSize(b and BOX.X - 12 or 150, b and 24 or 26)
+  if b then
+    At(main.goldButton, "TOPLEFT", 8, -72)
+    At(main.menuBtn, "RIGHT", main.close, "LEFT", -6, 0) -- (next to the ×, like the tall list: Moe, 2026-12-29)
+    At(main.incoming, "RIGHT", main.menuBtn, "LEFT", -10, 0)
+  else
+    At(main.menuBtn, "RIGHT", main.close, "LEFT", -6, 0)
+    At(main.goldButton, "RIGHT", main.menuBtn, "LEFT", -6, 0)
+    At(main.incoming, "TOPRIGHT", -16, -70)
+  end
+  main.stockButton:SetSize(b and BOX.X - 12 or 64, b and 24 or 22)
+  if b then At(main.stockButton, "TOPLEFT", 8, -100) else At(main.stockButton, "TOPRIGHT", -182, -42) end
+  main.incoming.short = b
+  for i, p in ipairs(main.profButtons) do
+    p:SetSize(b and 26 or 34, b and 26 or 34)
+    At(p, "TOPLEFT", b and 8 + (i - 1) * 32 or 16 + (i - 1) * 40, b and -41 or -56)
+  end
+  main.sep:SetShown(not b)
+  main.footer:SetShown(not b)
+  main.content:SetWidth(b and BOX.CARD * 2 + BOX.GAP or W - 28)
+
+  -- the picked batch: a bar under the list, or in the left column (what's in it above, the buttons below)
+  local bar = main.batchBar
+  bar:ClearAllPoints(); bar.start:ClearAllPoints(); bar.clear:ClearAllPoints(); bar.textBtn:ClearAllPoints()
+  if b then
+    bar:SetPoint("TOPLEFT", 8, -128); bar:SetSize(BOX.X - 12, 48)
+    bar.start:SetSize(108, 24); bar.start:SetPoint("BOTTOMLEFT", 3, 3)
+    bar.clear:SetSize(52, 24); bar.clear:SetPoint("BOTTOMRIGHT", -3, 3)
+    bar.textBtn:SetPoint("TOPLEFT", 6, -2); bar.textBtn:SetPoint("TOPRIGHT", -6, -2); bar.textBtn:SetHeight(18)
+  else
+    bar:SetPoint("BOTTOMLEFT", 14, 30); bar:SetPoint("BOTTOMRIGHT", -14, 30); bar:SetHeight(34)
+    bar.start:SetSize(108, 26); bar.start:SetPoint("RIGHT", -4, 0)
+    bar.clear:SetSize(56, 26); bar.clear:SetPoint("RIGHT", bar.start, "LEFT", -6, 0)
+    bar.textBtn:SetPoint("LEFT", 8, 0); bar.textBtn:SetPoint("RIGHT", bar.clear, "LEFT", -8, 0); bar.textBtn:SetHeight(30)
+  end
+  bar.text:SetFont(FONT, b and 12 or 13, "")
+  if UI.docked then
+    UI.PlaceDocked()
+    if craft then UI.PlaceCraft() end
+  else
+    main:SetSize(W, H)
+  end
+end
+
+-- the box's cards: two side by side; a heading takes a line of its own. Returns the height of it all
+function UI.PlaceCards(list)
+  local y, col = 0, 0
+  for i, row in ipairs(list) do
+    local r = main.rows[i]
+    if r then
+      r.custom = true
+      r:ClearAllPoints()
+      if row.header then
+        if col == 1 then y, col = y + 66, 0 end
+        r:SetHeight(26)
+        r:SetPoint("TOPLEFT", 0, -y); r:SetPoint("TOPRIGHT", 0, -y)
+        y = y + 28
+      else
+        r:SetWidth(BOX.CARD)
+        r:SetPoint("TOPLEFT", col * (BOX.CARD + BOX.GAP), -y)
+        if col == 1 then y, col = y + 66, 0 else col = 1 end
+      end
+    end
+  end
+  return y + (col == 1 and 66 or 0)
+end
+
+function UI.ToggleBox()
+  if Busy("box", UI.ToggleBox) then ns.Print("The recipes move as soon as combat ends.") return end
+  ns.db.box = (ns.db.box == false)
+  if not UI.docked then
+    ns.Print("Next time you open a crafting window, the recipes open " .. (ns.db.box and "in a box at the bottom." or "beside it."))
+  end
+  UI.Refresh()
+end
+
+-- Move this box: a cover you can grab anywhere (a card would catch the mouse); it locks when you let go
+function UI.MoveBox(on)
+  local m = rawget(main, "mover")
+  if not on then if m then m:Hide() end return end
+  if not UI.bottom or InCombatLockdown() then ns.Print("Can't move it in combat — try again after.") return end
+  if not m then
+    m = CreateFrame("Button", nil, main, "BackdropTemplate")
+    m:SetAllPoints(main)
+    Paint(m, { 0.12, 0.10, 0.04, 0.88 }, C.accent)
+    m.text = Text(m, 16, C.accent, "CENTER")
+    m.text:SetPoint("CENTER")
+    m.text:SetText("Drag me where you want me. Click to leave me here.")
+    m:RegisterForDrag("LeftButton")
+    m:SetScript("OnDragStart", function() if not InCombatLockdown() then UI.moving = true; main:StartMoving() end end)
+    m:SetScript("OnDragStop", function()
+      if not UI.moving then return end
+      main:StopMovingOrSizing()
+      UI.moving = nil
+      local k = (main:GetEffectiveScale() or 1) / (UIParent:GetEffectiveScale() or 1)
+      ns.db.boxPos = { x = ((main:GetLeft() or 0) + BOX.W / 2) * k, y = (main:GetBottom() or 0) * k }
+      UI.dockKey = nil
+      UI.MoveBox(false)
+      UI.PlaceDocked()
+    end)
+    m:SetScript("OnClick", function() UI.MoveBox(false) end)
+    m:SetScript("OnHide", function() -- (you ran off or closed it halfway through a drag)
+      if UI.moving then main:StopMovingOrSizing(); UI.moving, UI.dockKey = nil, nil end
+    end)
+    main.mover = m
+  end
+  m:SetFrameLevel(main:GetFrameLevel() + 50)
+  m:Show()
 end
 
 -- ---------------------------------------------------------------- tell the guild
@@ -1250,7 +1553,7 @@ function UI.UpdateBatchBar()
     local n = 0
     for _, e in ipairs(last.list) do n = n + math.max(0, e.qty) end
     bar.mode = "last"
-    bar.text:SetText("Batch closed: |cffffffff" .. #last.list .. (#last.list == 1 and " recipe" or " recipes") .. " · " .. n .. " left|r")
+    bar.text:SetText((UI.bottom and "Closed: |cffffffff" or "Batch closed: |cffffffff") .. #last.list .. (#last.list == 1 and " recipe" or " recipes") .. " · " .. n .. " left|r")
     bar.start:SetLabel("Bring back »"); bar.clear:SetLabel("Forget"); bar.clear:Show()
     bar:Show()
     return 40
@@ -1259,11 +1562,13 @@ function UI.UpdateBatchBar()
   local n = 0
   for _, e in ipairs(list) do n = n + math.max(0, e.qty) end
   if active then
-    bar.text:SetText("Making a batch: |cffffffff" .. #list .. (#list == 1 and " recipe" or " recipes") .. " · " .. n .. " to make|r")
+    -- (the bottom box stays up while you craft: the count is on the batch itself, across the top)
+    bar.text:SetText(UI.bottom and ("Making |cffffffff" .. #list .. (#list == 1 and " recipe|r" or " recipes|r"))
+      or ("Making a batch: |cffffffff" .. #list .. (#list == 1 and " recipe" or " recipes") .. " · " .. n .. " to make|r"))
     bar.start:SetLabel("Show box »"); bar.clear:Hide()
   else
     bar.clear:SetLabel("Clear")
-    bar.text:SetText("Batch: |cffffffff" .. #list .. (#list == 1 and " recipe" or " recipes") .. " · " .. n .. " to make|r")
+    bar.text:SetText((UI.bottom and "|cffffffff" or "Batch: |cffffffff") .. #list .. (#list == 1 and " recipe" or " recipes") .. " · " .. n .. " to make|r")
     bar.start:SetLabel("Start batch »"); bar.clear:Show()
   end
   bar:Show()
@@ -1293,71 +1598,53 @@ local function SetRecipeTooltip(row)
   else GameTooltip:AddLine(RowName(row)) end
 end
 
--- stock, last sold, and the best way to turn one into gold (post / vendor / disenchant).
--- tt = any tooltip; compact = the short version for item tooltips
-function UI.AddSellingLines(tt, row, compact)
-  if not row or not row.itemID or row.noItem then return end
-  local S = ns.Sales
-  local st = S.Stock(row.itemID)
+-- the bottom of a recipe's hover, one fact per line: how many you have, what to do now, what a vendor pays (Moe,
+-- 2026-12-29: no post price here, you see the real one at the auction house)
+local HOW_AH = { ah = "sell on the AH", vendor = "sell to a vendor", de = "disenchant it" }
+-- what to do now -> text, r, g, b (nil: nothing to say)
+function UI.NextStepText(row, st, a)
+  local function Good(t) return t, 0.4, 0.82, 0.48 end
+  local function Bad(t) return t, 0.92, 0.38, 0.38 end
+  local function Gray(t) return t, 0.75, 0.75, 0.75 end
   if st.total > 0 then
-    tt:AddDoubleLine("Your stock", st.total .. "  |cff9a9da4(" .. S.StockDetail(st) .. ")|r", 1, 1, 1, 1, 1, 1)
+    if st.listed == st.total then return Gray("Wait, all listed") end
+    if not a.best then return Gray("Scan the AH for prices") end
+    local how = HOW_AH[a.best]
+    if a.best == "de" then return Good("Disenchant (≈ " .. Money(a.de.value) .. ")") end
+    return Good(how:sub(1, 1):upper() .. how:sub(2))
   end
-  local r = S.Recent(row.itemID)
-  if r and r.lastSold then
-    tt:AddDoubleLine("Last sold", ns.FormatAgo(time() - r.lastSold) .. (r.soldWeek > 0 and ("  · " .. r.soldWeek .. " this week") or ""), 1, 1, 1, 1, 1, 1)
+  if not row.profit or not a.best then return Gray("Scan the AH for prices") end
+  if row.profit < 0 then
+    if row.known and (row.chance or 0) > 0 then return Bad("Craft it only for skill-ups") end
+    return Bad("Don't craft it, it loses money")
   end
-  if r and r.lastExpired and not compact then
-    tt:AddDoubleLine("Last expired", ns.FormatAgo(time() - r.lastExpired), 1, 1, 1, 0.8, 0.8, 0.8)
-  end
-  local u = S.Undercut(row.itemID)
-  if u then
-    tt:AddDoubleLine("Undercut", "yours " .. Money(u.unit) .. " · lowest " .. Money(u.lowest), 1, 1, 1, 0.92, 0.38, 0.38)
-  end
-  local a = S.Advice(row)
+  if a.stopMaking then return Bad("Don't craft it now, prices are low") end
+  if not row.known then return Gray("Learn it first") end
+  return Good("Craft it, " .. HOW_AH[a.best])
+end
+-- into: the bag tooltip says CRAFT IT on top (Tip.CraftInto), so the next step is that
+function UI.AddStockLines(tt, row, into)
+  if not row or not row.itemID or row.noItem then return end
+  local st, a = ns.Sales.Stock(row.itemID), ns.Sales.Advice(row)
+  local r, g, b = 1, 0.82, 0
+  tt:AddLine(" ")
+  if st.total > 0 then tt:AddDoubleLine("In stock", st.total .. "  |cff9a9da4(" .. ns.Sales.StockDetail(st) .. ")|r", r, g, b, 1, 1, 1)
+  else tt:AddDoubleLine("In stock", "0", r, g, b, 0.6, 0.6, 0.6) end
   if not a then return end
-  local green, dim = { 0.4, 0.82, 0.48 }, { 0.75, 0.75, 0.75 }
-  local function DEText()
-    local de = a.de
-    local t = "≈ " .. Money(de.value) .. (de.unpriced and "+" or "")
-    if not de.mine then t = t .. "  (no enchanter)" end
-    return t
+  local text, tr, tg, tb = UI.NextStepText(row, st, a)
+  if into and not (st.total > 0 and st.listed == st.total) then text, tr, tg, tb = "Make " .. into.name .. " with it", 0.4, 0.82, 0.48 end
+  if text then tt:AddDoubleLine("Next step", text, r, g, b, tr, tg, tb) end
+  local vendor = ns.Prices.VendorSell(row.itemID)
+  if vendor then tt:AddDoubleLine("Vendor price", vendor > 0 and Money(vendor) or "can't be sold to one", r, g, b, 1, 1, 1) end
+  if st.total > 0 then
+    if a.best == "ah" and a.warn then tt:AddLine(a.warn, 0.96, 0.8, 0.33, true) end
+    if a.stopMaking and row.known and not into then tt:AddLine("No way of selling it covers the mats now — don't make more.", 0.92, 0.38, 0.38, true) end
   end
-  if compact then
-    tt:AddDoubleLine("Best move", a.text, 1, 1, 1, green[1], green[2], green[3])
-    local alt = {}
-    if a.suggested then alt[#alt + 1] = "AH " .. Money(a.suggested) end
-    if a.vendor > 0 then alt[#alt + 1] = "vendor " .. Money(a.vendor) end
-    if a.de then alt[#alt + 1] = "disenchant " .. DEText() end
-    if #alt > 0 then tt:AddLine(table.concat(alt, " · "), dim[1], dim[2], dim[3], true) end
-    if a.warn then tt:AddLine(a.warn, 0.96, 0.8, 0.33, true) end
-  else
-    tt:AddLine(" ")
-    tt:AddLine("What to do with one you've made", 0.89, 0.71, 0.29)
-    local function Best(k) return a.best == k and "  |cff66d17a« best|r" or "" end
-    if a.suggested then
-      local net = "nets " .. Money(a.ahNet) .. (a.depositLoss > 0 and " after cut + lost deposits" or " after the 5% cut")
-      tt:AddDoubleLine("Post at " .. Money(a.suggested) .. Best("ah"), net, 1, 1, 1, dim[1], dim[2], dim[3])
-      if a.warn then tt:AddLine(a.warn, 0.96, 0.8, 0.33, true) end
-    end
-    tt:AddDoubleLine("Vendor" .. Best("vendor"), a.vendor > 0 and Money(a.vendor) or "can't", 1, 1, 1, dim[1], dim[2], dim[3])
-    if a.de then
-      tt:AddDoubleLine("Disenchant" .. Best("de"), DEText(), 1, 1, 1, dim[1], dim[2], dim[3])
-      tt:AddLine("Disenchant values use the classic tables — Forever can differ a little.", 0.6, 0.6, 0.6, true)
-    end
-  end
-  if a.stopMaking then tt:AddLine("No way of selling it covers the mats now — don't make more.", 0.92, 0.38, 0.38, true) end
 end
 
 -- Enchanting rods: a tool you need one of. Runed rods bind on pickup — they can't be bought, only made
 -- (the Silver Rod etc. that goes into them can be). So a needed rod is a normal craft: its recipe panel.
 UI.RODS = { [6218] = true, [6339] = true, [11130] = true, [11145] = true, [16207] = true }
-function UI.IsRod(itemID)
-  if not itemID then return false end
-  if UI.RODS[itemID] then return true end
-  local n = GetItemInfo and GetItemInfo(itemID)
-  return type(n) == "string" and n:find("^Runed .+ Rod$") ~= nil
-end
-
 -- the Enchanting recipe that makes a rod, as a list row (cost, known, learn)
 function UI.RodRow(itemID)
   for spellID, d in pairs(ns.RecipeData or {}) do
@@ -1411,24 +1698,24 @@ end
 
 function UI.RowTooltip(owner, row)
   if not row then return end
-  GameTooltip:SetOwner(owner, "ANCHOR_RIGHT")
+  UI.Tip(owner, "ANCHOR_RIGHT")
   SetRecipeTooltip(row)
   GameTooltip:AddLine(" ")
   GameTooltip:AddLine("Moe Money Crafts", 0.89, 0.71, 0.29)
   if not row.noItem and row.profit then ns.Tooltip.Headline(GameTooltip, row.profit, true) end
+  if row.known then ns.Tooltip.CraftOrSell(GameTooltip, row) end
   local s = row.sale
 
   -- at a glance: the numbers that decide "make it or not", bright; the details below are dimmer
   local GOLD = { 1, 0.82, 0 }
   if not row.noItem then
     ns.Tooltip.EarnedLine(GameTooltip, row) -- the same big line as the item tooltip
+    local fate = ns.Sales.Fate(row.itemID, s)
+    for _, l in ipairs(ns.Sales.FateLines(fate, s)) do GameTooltip:AddDoubleLine(l[1], l[2], GOLD[1], GOLD[2], GOLD[3], 1, 1, 1) end
     if s then
-      local rate = s.rate or 0
-      local rc = rate >= 0.5 and { 0.4, 0.95, 0.5 } or (rate >= 0.25 and { 0.96, 0.8, 0.33 } or { 0.92, 0.38, 0.38 })
-      GameTooltip:AddDoubleLine("Sold", s.sold .. " of " .. (s.sold + s.failed) .. " posts  ·  " .. math.floor(rate * 100 + 0.5) .. "%", GOLD[1], GOLD[2], GOLD[3], rc[1], rc[2], rc[3])
       if s.mean then GameTooltip:AddDoubleLine("Average sale", Money(s.mean), GOLD[1], GOLD[2], GOLD[3], 1, 1, 1) end
-    else
-      GameTooltip:AddDoubleLine("Sold", "none yet — make 5 to test the market", GOLD[1], GOLD[2], GOLD[3], 0.6, 0.6, 0.6)
+    elseif not fate.pct then
+      GameTooltip:AddDoubleLine("Sold", (row.profit or 0) > 0 and "none yet — make 5 to test the market" or "none yet", GOLD[1], GOLD[2], GOLD[3], 0.6, 0.6, 0.6)
     end
   end
   GameTooltip:AddDoubleLine("Mats per craft", row.cost and Money(row.cost) or "not all priced", GOLD[1], GOLD[2], GOLD[3], 1, 1, 1)
@@ -1443,24 +1730,20 @@ function UI.RowTooltip(owner, row)
   -- details
   GameTooltip:AddLine(" ")
   local DIM = 0.72
-  local d = DIFF[row.color] or C.dim
-  GameTooltip:AddDoubleLine("Color", (DIFF_NAME[row.color] or "?") .. string.format("  (%d%% skill-up)", math.floor(row.chance * 100 + 0.5)), DIM, DIM, DIM, d[1], d[2], d[3])
-  if row.noItem then
-    GameTooltip:AddLine("Enchant — nothing to sell, it's a skill-up cost", 0.6, 0.6, 0.6)
-  else
-    local srcText = ({ sold = "your average sale", AH = "auction house", vendor = "merchant" })[row.valueSrc] or "?"
-    GameTooltip:AddDoubleLine("Brings in", Money(row.value) .. " (" .. srcText .. ")", DIM, DIM, DIM, 0.85, 0.85, 0.85)
-  end
-  if row.depositLoss then
+  if row.noItem then GameTooltip:AddLine("Enchant — nothing to sell, it's a skill-up cost", 0.6, 0.6, 0.6) end
+  if row.depositLoss and row.depositLoss * (row.yield or 1) >= 0.5 then
     local _, real = ns.Sales.Deposit(row.itemID)
     GameTooltip:AddDoubleLine("Lost deposits", "-" .. Money(row.depositLoss * (row.yield or 1)) .. string.format("  (%d expired, %d sold)", row.sale.failed, row.sale.sold)
       .. (real and "" or "  est."), DIM, DIM, DIM, 0.92, 0.38, 0.38)
-    if not real then GameTooltip:AddLine("Deposit is estimated until you post one — then it's exact.", 0.6, 0.6, 0.6, true) end
   end
   UI.StationLines(GameTooltip, row)
-  local p = row.profit or 0
-  GameTooltip:AddDoubleLine("Profit per craft", SignedMoney(row.profit) .. (row.valueSrc == "vendor" and " (sold to a vendor)"
-    or (row.depositLoss and " (AH, after cut + lost deposits)" or " (AH, after 5% cut)")), DIM, DIM, DIM, p >= 0 and 0.4 or 0.92, p >= 0 and 0.82 or 0.38, 0.4)
+  local h = row.hourly -- (Gold per hour list)
+  if h then
+    local parts = h.secs - h.own
+    GameTooltip:AddDoubleLine("Gold per hour", UI.HourText(row) .. " (" .. (h.rack and ("one rack an hour: " .. h.rack .. " crafts")
+      or (UI.CraftTime(row.spellID) .. " each" .. (parts >= 0.5 and (" + " .. math.floor(parts + 0.5) .. "s for its parts") or ""))) .. ")",
+      DIM, DIM, DIM, 0.4, 0.82, 0.4)
+  end
   if row.noItem then
     -- no market lines for enchants
   elseif row.price then
@@ -1469,18 +1752,29 @@ function UI.RowTooltip(owner, row)
   else
     GameTooltip:AddLine("Not seen on the auction house in your scans", 0.6, 0.6, 0.6)
   end
-  if s and not row.noItem then
-    if s.last then GameTooltip:AddDoubleLine("Last sold", Money(s.last), DIM, DIM, DIM, 0.85, 0.85, 0.85) end
-    local posts = row.itemID and ns.Sales.Posts(row.itemID)
+  if not row.noItem and row.itemID then
+    -- the last sale on one line: price · when · how many this week
+    local rec, last = ns.Sales.Recent(row.itemID), {}
+    if s and s.last then last[1] = Money(s.last) end
+    if rec and rec.lastSold then
+      last[#last + 1] = ns.FormatAgo(time() - rec.lastSold)
+      if rec.soldWeek > 0 then last[#last + 1] = rec.soldWeek .. " this week" end
+    end
+    if #last > 0 then GameTooltip:AddDoubleLine("Last sold", table.concat(last, " · "), DIM, DIM, DIM, 0.85, 0.85, 0.85) end
+    local u = ns.Sales.Undercut(row.itemID)
+    if u then GameTooltip:AddDoubleLine("Undercut", "yours " .. Money(u.unit) .. " · lowest " .. Money(u.lowest), DIM, DIM, DIM, 0.92, 0.38, 0.38) end
+    -- the prices you tried: on Slow sellers only, the latest five
+    local posts = state.tab == "slow" and ns.Sales.Posts(row.itemID)
     if posts then
       GameTooltip:AddLine(" ")
-      GameTooltip:AddLine("What you posted (Auctionator)", 0.89, 0.71, 0.29)
-      for _, g in ipairs(posts) do
+      GameTooltip:AddLine("What you posted" .. (#posts > 5 and " (latest 5 prices)" or ""), 0.89, 0.71, 0.29)
+      for i = math.max(1, #posts - 4), #posts do
+        local g = posts[i]
         GameTooltip:AddDoubleLine(Money(g.price) .. " each", g.qty .. " posted · " .. date("%b %d", g.time), DIM, DIM, DIM, 0.75, 0.75, 0.75)
       end
     end
   end
-  UI.AddSellingLines(GameTooltip, row, false)
+  UI.AddStockLines(GameTooltip, row)
   if row.learn then
     GameTooltip:AddLine(" ")
     GameTooltip:AddLine("How to get it", 0.89, 0.71, 0.29)
@@ -1551,6 +1845,7 @@ function UI.DealBuyClicked(d)
         ns.Print("Price went up since the search (" .. Money(p.total) .. ") — not buying. Click Check to look again.")
         AH.Cancel()
         AH.ladders[d.itemID] = nil
+        ns.Engine.Invalidate() -- that listing's price no longer counts anywhere
       else
         AH.Confirm()
       end
@@ -1565,29 +1860,56 @@ function UI.DealBuyClicked(d)
 end
 
 
+-- Every recipe list: a taller card with a line of its own for each kind of thing, so nothing runs into
+-- anything or gets cut off (Moe, 2026-12-28): name + profit / time, skill-up chance + sold on AH / earned, mats.
+-- right: where line 3 ends (the Batch or Learn button)
+local TALL, TALL_STEP = 62, 66
+local function TallCard(r, right)
+  r.custom, r.tall = true, true -- (ResetRow puts it back)
+  local x = 59
+  r:SetHeight(TALL)
+  r:ClearAllPoints(); r:SetPoint("TOPLEFT", 0, -(r.index - 1) * TALL_STEP); r:SetPoint("TOPRIGHT", 0, -(r.index - 1) * TALL_STEP)
+  r.icon:SetSize(42, 42)
+  r.name:ClearAllPoints(); r.name:SetPoint("TOPLEFT", x, -7); r.name:SetPoint("RIGHT", r.tag, "LEFT", -6, 0)
+  r.sub:ClearAllPoints(); r.sub:SetPoint("TOPLEFT", x, -26); r.sub:SetPoint("TOPRIGHT", r.bracket, "TOPLEFT", -8, 0)
+  r.line3:SetFont(FONT, 12, ""); r.line3:SetWordWrap(false)
+  r.line3:ClearAllPoints(); r.line3:SetPoint("TOPLEFT", x, -43); r.line3:SetPoint("TOPRIGHT", right or -82, -43)
+  r.line3:Show()
+end
+-- "20% skill" in the recipe's own color; nil for a gray one
+local function SkillText(row)
+  local chance = math.floor((row.chance or 0) * 100 + 0.5)
+  if chance <= 0 then return nil end
+  local d = DIFF[row.color] or C.text
+  return string.format("|cff%02x%02x%02x%d%% skill|r", d[1] * 255, d[2] * 255, d[3] * 255, chance)
+end
+
 -- a recipe the open trainer teaches: what it earns / costs per skill point, and a Learn button
 local function FillTrainerRow(r, row)
   r.data = row
   r.icon:SetTexture(ns.Engine.RecipeIcon(row))
   r.name:SetText(RowName(row) .. (row.yield > 1 and (" x" .. row.yield) or ""))
-  local chance = math.floor(row.chance * 100 + 0.5)
-  local bits = {}
+  -- (everything ends before the Learn button)
+  TallCard(r, -110)
+  r.name:SetPoint("RIGHT", r, "TOPRIGHT", -110, -15); r.sub:SetPoint("TOPRIGHT", -110, -26)
+  local bits, more = {}, {}
   local sort = ns.db.trainerSort or "profit"
   if row.notWorth then
     r.name:SetTextColor(unpack(C.dim))
-    bits[#bits + 1] = (row.profit and ("loses " .. ns.FormatMoney(-row.profit, true)) or "mats not priced") .. " · no skill-up"
+    bits[#bits + 1] = (row.profit and ("loses " .. ns.FormatMoney(-row.profit, true)) or "mats not priced")
   else
     r.name:SetTextColor(unpack(DIFF[row.color] or C.text))
-    if sort == "skill" and row.costPerPoint then bits[#bits + 1] = "≈ " .. ns.FormatMoney(row.costPerPoint, true) .. " per point" end
+    if sort == "skill" and row.costPerPoint then more[1] = "≈ " .. ns.FormatMoney(row.costPerPoint, true) .. " per point" end
     if row.profit and row.profit > 0 then
       bits[#bits + 1] = "|cff66d17a" .. SignedMoney(row.profit) .. "|r each " .. ns.SrcTag(row.valueSrc)
-      bits[#bits + 1] = row.payback == 1 and "pays back in 1 craft" or ("pays back in " .. row.payback .. " crafts")
+      more[#more + 1] = row.payback == 1 and "pays back in 1 craft" or ("pays back in " .. row.payback .. " crafts")
     elseif row.profit then
       bits[#bits + 1] = "|cffeb6161loses " .. ns.FormatMoney(-row.profit, true) .. "|r"
     end
-    bits[#bits + 1] = chance > 0 and (chance .. "% skill-up") or "no skill-up"
+    bits[#bits + 1] = SkillText(row)
   end
   r.sub:SetText(table.concat(bits, " · "))
+  r.line3:SetText(table.concat(more, " · "))
   r.profit:Hide(); r.bracket:Hide()
   local b = r.learnBtn
   local afford = not GetMoney or GetMoney() >= row.trainCost
@@ -1659,7 +1981,7 @@ end
 
 function UI.HeaderTooltip(owner, h)
   local s = h.section
-  GameTooltip:SetOwner(owner, "ANCHOR_RIGHT")
+  UI.Tip(owner, "ANCHOR_RIGHT")
   if s.key == "next" then
     GameTooltip:AddLine("Get next")
     GameTooltip:AddLine("The most profitable recipe you can learn right now that still gives you skill-ups.", 1, 1, 1, true)
@@ -1685,7 +2007,7 @@ function UI.HeaderTooltip(owner, h)
   elseif s.key == "spec" then
     local sp = s.spec
     GameTooltip:AddLine(sp.name .. " recipes")
-    GameTooltip:AddLine("Only a " .. sp.name .. " can learn these. They're kept off the main path above until you have it.", 1, 1, 1, true)
+    GameTooltip:AddLine("Only " .. ns.A(sp.name) .. " can learn these. They're kept off the main path above until you have it.", 1, 1, 1, true)
     GameTooltip:AddLine("How to get it: " .. UI.SpecNeeds(sp) .. ".", 1, 1, 1, true)
     local starters = UI.SpecStarters(sp)
     if #starters > 0 then GameTooltip:AddLine("Quest from: " .. table.concat(starters, ", "), 0.89, 0.71, 0.29, true) end
@@ -1757,9 +2079,13 @@ end
 local function BatchColumn(r, on)
   r.batchBtn:SetShown(on)
   r.profit:ClearAllPoints(); r.profit:SetPoint("TOPRIGHT", on and -82 or -10, -7)
-  r.bracket:ClearAllPoints(); r.bracket:SetPoint("BOTTOMRIGHT", on and -82 or -10, 7)
+  r.bracket:ClearAllPoints()
+  if r.tall then r.bracket:SetPoint("TOPRIGHT", on and -82 or -10, -26) else r.bracket:SetPoint("BOTTOMRIGHT", on and -82 or -10, 7) end
 end
 UI.BatchColumn = BatchColumn
+
+-- how many characters show, without the color codes
+local function Plain(s) return #(s:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")) end
 
 local function FillRow(r, row, tab)
   BatchColumn(r, false)
@@ -1771,15 +2097,20 @@ local function FillRow(r, row, tab)
   r.icon:SetTexture(ns.Engine.RecipeIcon(row))
   r.name:SetText(RowName(row) .. (row.yield > 1 and (" x" .. row.yield) or ""))
   r.name:SetTextColor(unpack(DIFF[row.color] or C.text))
-  local chance = math.floor(row.chance * 100 + 0.5)
   if tab == "toget" or tab == "browse" then
     if tab == "browse" and not row.learnNow then r.name:SetTextColor(unpack(C.dim)) end
     local sk = row.minSkill or (row.learn and row.learn.skill)
-    r.sub:SetText((row.spec and ("|cffe2b54a" .. row.spec.short .. " only|r  ·  ") or "") .. UI.StationTag(row)
-      .. (sk and ("|cffffffffSkill " .. sk .. "|r  ·  ") or "")
-      .. (chance > 0 and (chance .. "% skill-up  ·  ") or "")
-      .. UI.SourceText(row.learn))
+    TallCard(r, -10)
+    -- line 2: the skill it needs, your skill-up chance, and what else it takes; line 3: where to get it
+    local bits = {}
+    if row.spec then bits[1] = "|cffe2b54a" .. row.spec.short .. " only|r" end
+    if sk then bits[#bits + 1] = "|cffffffffSkill " .. sk .. "|r" end
+    bits[#bits + 1] = SkillText(row)
+    if row.station then bits[#bits + 1] = "|cfff5cc55needs " .. row.station.name .. "|r" end
+    r.sub:SetText(table.concat(bits, " · "))
+    r.line3:SetText(UI.SourceText(row.learn))
   elseif tab == "slow" then
+    TallCard(r)
     -- what you posted it at (latest 2 prices), then the verdict: what to do with the ones you have
     local posts = row.itemID and ns.Sales.Posts(row.itemID)
     local bits = {}
@@ -1788,19 +2119,24 @@ local function FillRow(r, row, tab)
     end
     local sub = #bits > 0 and ("posted " .. table.concat(bits, ", ")) or "posted (prices not recorded)"
     local a = ns.Sales.Advice(row)
+    r.line3:SetText("")
     if a then
       local verdict = ({ ah = a.text:gsub(" %(.*%)$", ""), vendor = "Vendor it", de = "Disenchant" })[a.best] or a.text
-      sub = sub .. "  |cff66d17a» " .. verdict .. "|r"
+      r.line3:SetText("|cff66d17a» " .. verdict .. "|r")
     end
     r.sub:SetText(sub)
     local s = row.sale
-    local pct = math.floor((s.rate or 0) * 100 + 0.5)
-    r.profit:SetText(pct .. "% sold")
+    -- "success", not "sold": the other tabs' "95% sold on AH" is where the ones you made went (Moe, 2026-12-29)
+    local pct, all = ns.Sales.SuccessRate(s)
+    pct = pct or 0
+    r.profit:SetText(pct .. "% success")
     r.profit:SetTextColor(unpack(pct < 25 and C.bad or (pct < 50 and C.warn or C.good)))
-    r.bracket:SetText("sold " .. ns.ShortNum(s.sold) .. " of " .. ns.ShortNum(s.sold + s.failed))
+    local count = ns.ShortNum(s.sold) .. " of " .. ns.ShortNum(all) .. " posts"
+    -- beside long prices there's no room for "sold" (about 42 characters in all)
+    if Plain((sub:gsub("×", "x"))) + #count + 5 <= 42 then count = count .. " sold" end
+    r.bracket:SetText(count)
     if row.known and ns.Tracker.CanBatch(row) then
       BatchColumn(r, true)
-      r.sub:SetPoint("RIGHT", r, "RIGHT", -176, 0)
       local inIt = ns.Tracker.InBatch(row.spellID)
       r.batchBtn:SetLabel(inIt and "|cff66d17aIn batch|r" or "+ Batch")
       r.batchBtn:SetTint(inIt and C.good or nil)
@@ -1808,27 +2144,45 @@ local function FillRow(r, row, tab)
     r:Show()
     return
   else
-    local sub = UI.StationTag(row) .. (chance > 0 and (chance .. "% skill-up") or "no skill-up") .. " · mats " .. Money(row.cost)
-    if row.fallback then sub = "cheapest skill-up · " .. sub end
-    -- how long one takes (a slow craft can pay less per minute than a quick cheap one)
+    TallCard(r)
+    local bits, more = {}, {}
+    -- line 2: how long one takes (a slow craft can pay less per minute than a quick cheap one), how many you already have
+    -- (bags, bank, mail, listed, other characters) and the skill-up chance in the recipe's own color, nothing for a gray one
     local t = UI.CraftTime(row.spellID)
-    if t then sub = "|cff8cbfff" .. t .. "|r · " .. sub end
-    -- Top movers: what it has made you so far
-    if tab == "maxprofit" and (ns.db.profitSort or "movers") == "movers" and row.sale and row.sale.soldValue then
-      sub = "|cff66d17amade " .. ns.FormatMoney(row.sale.soldValue, true) .. "|r · " .. sub
+    local st = row.itemID and not row.noItem and ns.Sales.Stock(row.itemID)
+    local stock = st and st.total > 0 and ("stock " .. ns.ShortNum(st.total)) or nil
+    local skill = SkillText(row)
+    -- all three beside a long "100% sold on AH" only fit with the time in whole minutes
+    if t and stock and skill and Plain(t .. stock .. skill .. (SaleBracket(row) or "")) > 36 then
+      t = t:gsub("^(%d+m) %d+s$", "%1")
     end
-    -- what you already own of it (bags, bank, mail, listed, other characters)
-    local st = row.itemID and ns.Sales.Stock(row.itemID)
-    if st and st.total > 0 then sub = sub .. " · |cff8cbfff" .. st.total .. " in stock|r" end
-    r.sub:SetText(sub)
+    if t then bits[1] = "|cff8cbfff" .. t .. "|r" end
+    if stock then bits[#bits + 1] = "|cffffffff" .. stock .. "|r" end
+    bits[#bits + 1] = skill
+    -- line 3: what it earned you (Top movers; the tooltip's EARNED SO FAR), its mats, and why it's here if it loses
+    local earned = tab == "maxprofit" and (ns.db.profitSort or "movers") == "movers" and ns.Tooltip.Earned(row) or nil
+    if earned then more[1] = (earned >= 0 and "|cff66d17a" or "|cffeb6161") .. "earned " .. ns.FormatMoney(earned, true) .. "|r" end
+    -- Gold per hour: the number it's ranked by
+    if tab == "maxprofit" and row.hourly then more[1] = "|cff66d17a" .. UI.HourText(row) .. " an hour|r" end
+    -- shows a loss, but pays when the mats are ones you already have (nobody would think to hover over it)
+    local worth
+    if row.known and (row.profit or 0) <= 0 then
+      local _, gain = ns.Engine.CraftOrSell(row)
+      worth = gain and gain > 0
+    end
+    if not (earned and worth) then more[#more + 1] = "mats " .. ns.FormatMoney(row.cost, true) end
+    if worth then more[#more + 1] = "|cff66d17aworth it with your mats|r"
+    elseif row.fallback then more[#more + 1] = "cheapest skill-up" end
+    r.sub:SetText(table.concat(bits, " · "))
+    r.line3:SetText(table.concat(more, " · "))
   end
   r.profit:SetText(SignedMoney(row.profit))
   r.profit:SetTextColor(unpack((row.profit or 0) > 0 and C.good or C.bad))
   r.tag:SetText(tab ~= "slow" and row.profit and ns.SrcTag(row.valueSrc) or "")
-  r.bracket:SetText(row.noItem and "|cff8a8d94enchant|r" or (SaleBracket(row.sale)))
+  r.bracket:SetText(row.noItem and "|cff8a8d94enchant|r" or (SaleBracket(row)))
   if row.known and tab ~= "toget" and ns.Tracker.CanBatch(row) then
     BatchColumn(r, true)
-    r.sub:SetPoint("RIGHT", r, "RIGHT", -176, 0)
+    r.line3:SetPoint("TOPRIGHT", -82, -43)
     local inIt = ns.Tracker.InBatch(row.spellID)
     r.batchBtn:SetLabel(inIt and "|cff66d17aIn batch|r" or "+ Batch")
     r.batchBtn:SetTint(inIt and C.good or nil)
@@ -1879,10 +2233,12 @@ function UI.Refresh()
   local order = ench and { "shop", "levelup", "maxprofit", "toget", "browse" } or { "skillups", "maxprofit", "toget", "browse", "slow" }
   local byKey = {}
   for _, t in ipairs(main.tabs) do byKey[t.key] = t; t:Hide() end
-  local tx = 14
+  UI.SetShape() -- (the tab decides it too)
+  local box = UI.bottom
+  local tx = box and BOX.X or 14
   for _, k in ipairs(order) do
     local t = byKey[k]
-    t:ClearAllPoints(); t:SetPoint("TOPLEFT", tx, -100); t:Show()
+    t:ClearAllPoints(); t:SetPoint("TOPLEFT", tx, box and -4 or -100); t:Show()
     tx = tx + t.w + 4
   end
   for _, t in ipairs(main.tabs) do
@@ -1894,19 +2250,23 @@ function UI.Refresh()
   main.lvl:SetShown(state.tab == "levelup")
 
   -- gold tally on the header button
-  local week = ns.Sales.Tally(7)
-  if week then
+  local week, reading = ns.Sales.Tally(7)
+  if reading then
+    main.goldButton:SetLabel("Week  |cff9a9da4…|r") -- (your sales are still being read: it fills in by itself)
+  elseif week then
     main.goldButton:SetLabel("Week  " .. (week.net >= 0 and "|cff66d17a+" or "|cffeb6161-") .. ns.FormatMoney(math.abs(week.net), true) .. "|r")
   else
     main.goldButton:SetLabel("Gold")
   end
+  main.incoming:Update()
+  main.stockButton:SetLabel((ns.StockWindow.ButtonLabel(not box)))
 
   -- scan status
   local scanAt = ns.Prices.LastScanTime()
   if not ns.Prices.HasAuctionator() then
-    main.scan:SetText("|cffeb6161Auctionator not loaded — no prices|r")
+    main.scan:SetText(box and "|cffeb6161No Auctionator, no prices|r" or "|cffeb6161Auctionator not loaded — no prices|r")
   elseif not scanAt then
-    main.scan:SetText("|cfff5cc55No scan yet — run a full scan in Auctionator|r")
+    main.scan:SetText(box and "|cfff5cc55No Auctionator scan yet|r" or "|cfff5cc55No scan yet — run a full scan in Auctionator|r")
   else
     local age = time() - scanAt
     local col = age > ns.STALE_SCAN_SECONDS and "|cfff5cc55" or "|cff9a9da4"
@@ -1932,14 +2292,12 @@ function UI.Refresh()
     main.banner:Hide()
   end
   if not state.line then
-    main.profLabel:SetText("")
     UI.RefreshMilestone(nil)
     main.empty:SetText("No crafting profession on this character.")
     main.footer:SetText("")
     return
   end
   local prof = ns.Professions.Get(state.line)
-  main.profLabel:SetText(string.format("%s  |cff9a9da4%d/%d|r", prof.name, prof.skill, prof.max))
   UI.RefreshMilestone(prof)
   UI.RefreshCooldownButton()
   if state.tab == "shop" then UI.RefreshShop() return end
@@ -1958,16 +2316,16 @@ function UI.Refresh()
     UI.EnsureRows(#list)
   end
   local sectioned = (state.tab == "toget" and not lists.trainer and lists.togetSections ~= nil) or (state.tab == "browse" and browseBy == "group")
-  if sectioned and state.tab == "toget" then list = TogetDisplay(lists) end
+  if sectioned and state.tab == "toget" then list = TogetDisplay(lists); UI.EnsureRows(#list) end
   for i, row in ipairs(list) do if main.rows[i] then FillRow(main.rows[i], row, state.tab) end end
   -- sectioned: headers are short rows, so lay the rows out top to bottom
-  local contentH = #list * 50
+  local contentH = #list * TALL_STEP
   if sectioned then
     local cy = 0
     for i, row in ipairs(list) do
       local r = main.rows[i]
       if r then
-        local h = row.header and 26 or 46
+        local h = row.header and 26 or TALL
         r.custom = true
         r:SetHeight(h)
         r:ClearAllPoints(); r:SetPoint("TOPLEFT", 0, -cy); r:SetPoint("TOPRIGHT", 0, -cy)
@@ -1976,18 +2334,20 @@ function UI.Refresh()
     end
     contentH = cy
   end
+  if box then contentH = UI.PlaceCards(list) end
 
   if lists.scanned and state.tab == "toget" and not lists.trainerSeen and #unscanned == 0 then -- only without Wowhead data
     main.hint:SetText("Tip: visit your " .. prof.name .. " trainer once to add trainer recipes here.")
   end
 
   -- stack the top area: banner, Skill-ups switch + note, tip line, then the scrolling list
-  local y = -138
+  local y, x0, x1 = box and BOX.TOP or -138, box and BOX.X or 14, box and -8 or -14
   if main.banner:IsShown() then
     main.banner:ClearAllPoints()
-    main.banner:SetPoint("TOPLEFT", 14, y); main.banner:SetPoint("TOPRIGHT", -14, y)
-    y = y - 54
+    main.banner:SetPoint("TOPLEFT", x0, y); main.banner:SetPoint("TOPRIGHT", x1, y)
+    y = y - (box and 50 or 54)
   end
+  main.note = false
   local atTrainer = state.tab == "toget" and lists.trainer ~= nil
   main.browse:Hide()
   if state.tab == "skillups" or state.tab == "maxprofit" or atTrainer or state.tab == "browse" then
@@ -2008,13 +2368,21 @@ function UI.Refresh()
       note = mode == "profit" and "Most profit first — all can still give a skill-up."
         or "Best chance of a skill-up first — all still make a profit."
     else
-      opts = { { "movers", "Top movers" }, { "highest", "Highest profit" } }
+      opts = { { "movers", "Top movers" }, { "highest", "Highest profit" }, { "hour", "Gold per hour" } }
       mode = ns.db.profitSort or "movers"
-      note = mode == "highest" and "Most profit per craft first — sell record on the right (red = not moving)."
-        or "Your sellers (20+ sold, or 3+ and half of what you posted) — most gold made first. Red = under right now."
+      -- (no note: the buttons say it, and the cards get the room)
     end
-    for i, b in ipairs(main.switch.buttons) do b.key = opts[i][1]; b:SetLabel(opts[i][2]) end
-    main.switch:ClearAllPoints(); main.switch:SetPoint("TOPLEFT", 14, y); main.switch:Show()
+    -- in the box they share the tabs' line, up to the incoming gold
+    local room = box and math.max(200, BOX.W - 102 - (main.incoming:GetWidth() or 100) - 12 - (tx + 6)) or W - 28
+    main.note = note or false
+    for i, b in ipairs(main.switch.buttons) do
+      local o, w = opts[i], room / #opts
+      b:SetShown(o ~= nil)
+      b.key = o and o[1]
+      if o then b:SetLabel(o[2]); b:SetWidth(w); b:ClearAllPoints(); b:SetPoint("LEFT", (i - 1) * w, 0) end
+    end
+    main.switch:SetWidth(room)
+    main.switch:ClearAllPoints(); main.switch:SetPoint("TOPLEFT", box and tx + 6 or 14, box and -4 or y); main.switch:Show()
     for _, b in ipairs(main.switch.buttons) do
       local on = b.key == mode
       b:SetBackdropColor(unpack(on and C.rowHover or C.row))
@@ -2023,10 +2391,10 @@ function UI.Refresh()
     end
     main.switchNote:ClearAllPoints()
     main.switchNote:SetPoint("TOPLEFT", 14, y - 34); main.switchNote:SetPoint("TOPRIGHT", -14, y - 34)
-    main.switchNote:SetText(note)
-    main.switchNote:Show()
-    y = y - 56
-    if state.tab == "browse" then
+    main.switchNote:SetText(note or "")
+    main.switchNote:SetShown(note ~= nil and not box)
+    if not box then y = y - (note and 56 or 34) end
+    if state.tab == "browse" and not box then
       y = y - math.max(0, (main.switchNote:GetStringHeight() or 14) - 14)
     end
   else
@@ -2034,9 +2402,10 @@ function UI.Refresh()
     if state.tab == "slow" then
       main.switchNote:ClearAllPoints()
       main.switchNote:SetPoint("TOPLEFT", 14, y); main.switchNote:SetPoint("TOPRIGHT", -14, y)
-      main.switchNote:SetText("Everything that expired on you, worst sell rate first — and the prices you tried.")
-      main.switchNote:Show()
-      y = y - 24
+      main.note = "Everything that expired on you, worst sell rate first — and the prices you tried."
+      main.switchNote:SetText(main.note)
+      main.switchNote:SetShown(not box)
+      if not box then y = y - 24 end
     else
       main.switchNote:Hide()
     end
@@ -2044,22 +2413,23 @@ function UI.Refresh()
   local under = ns.Sales.Undercuts()
   if #under > 0 then
     main.undercut.list = under
-    main.undercut.text:SetText("Undercut on " .. #under .. " of your auctions — hover to see")
-    main.undercut:SetWidth(W - 28)
-    main.undercut:ClearAllPoints(); main.undercut:SetPoint("TOPLEFT", 14, y)
+    main.undercut.text:SetText("Undercut on " .. #under .. (box and (#under == 1 and " auction" or " auctions") or " of your auctions — hover to see"))
+    main.undercut:SetWidth(box and BOX.X - 14 or W - 28)
+    main.undercut:ClearAllPoints(); main.undercut:SetPoint("TOPLEFT", box and 10 or 14, box and -179 or y)
     main.undercut:Show()
-    y = y - 22
+    if not box then y = y - 22 end
   else
     main.undercut:Hide()
   end
   if main.hint:GetText() and main.hint:GetText() ~= "" then
     main.hint:ClearAllPoints()
-    main.hint:SetPoint("TOPLEFT", 14, y); main.hint:SetPoint("TOPRIGHT", -14, y)
+    main.hint:SetPoint("TOPLEFT", x0, y); main.hint:SetPoint("TOPRIGHT", x1, y)
     y = y - 22
   end
   main.scroll:ClearAllPoints()
-  main.scroll:SetPoint("TOPLEFT", 14, y - 2)
-  main.scroll:SetPoint("BOTTOMRIGHT", -14, 30 + UI.UpdateBatchBar())
+  local barH = UI.UpdateBatchBar()
+  main.scroll:SetPoint("TOPLEFT", x0, box and y or y - 2)
+  main.scroll:SetPoint("BOTTOMRIGHT", x1, box and 6 or 30 + barH)
   -- "nothing here" text sits at the top of the list area, under the switch / undercut / tip lines
   main.empty:ClearAllPoints(); main.empty:SetPoint("TOP", main.scroll, "TOP", 0, -24)
   main.content:SetHeight(math.max(1, contentH))
@@ -2076,6 +2446,8 @@ function UI.Refresh()
     if state.tab == "skillups" then main.empty:SetText("Nothing you know gives a skill-up with priced mats.\nCheck Recipes to get.")
     elseif state.tab == "maxprofit" and (ns.db.profitSort or "movers") == "movers" then
       main.empty:SetText("Nothing has proven itself yet — an item needs 20+ sales, or 3+ and at least half of what you posted.\nSee Highest profit.")
+    elseif state.tab == "maxprofit" and ns.db.profitSort == "hour" and #lists.highest > 0 then
+      main.empty:SetText("No craft time is known yet for the recipes that pay.\nCraft one a few times, or see Highest profit.")
     elseif state.tab == "maxprofit" then main.empty:SetText("Nothing you know is profitable at current prices.")
     elseif state.tab == "toget" and lists.trainer then
       main.empty:SetText("This trainer has nothing new for you right now.")
@@ -2107,7 +2479,7 @@ local function BuildCraft()
   iconBtn.tex:SetAllPoints()
   iconBtn.tex:SetTexCoord(0.08, 0.92, 0.08, 0.92)
   iconBtn:SetScript("OnEnter", function(self)
-    if state.row then GameTooltip:SetOwner(self, "ANCHOR_LEFT"); SetRecipeTooltip(state.row); GameTooltip:Show() end
+    if state.row then UI.Tip(self, "ANCHOR_LEFT"); SetRecipeTooltip(state.row); GameTooltip:Show() end
   end)
   iconBtn:SetScript("OnLeave", function() GameTooltip:Hide() end)
   iconBtn:SetScript("OnClick", function() if state.row and IsShiftKeyDown() then UI.ShiftLink(RowLinkTarget(state.row)) end end)
@@ -2128,7 +2500,7 @@ local function BuildCraft()
     if state.row and state.row.known then ns.Tracker.Start(state.row.line, state.row.spellID, state.qty) end
   end)
   craft.start:SetScript("OnEnter", function(self)
-    GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+    UI.Tip(self, "ANCHOR_BOTTOM")
     local list, active = ns.Tracker.Batch()
     if self.showBox then
       GameTooltip:AddLine("Show the batch box")
@@ -2185,7 +2557,7 @@ local function BuildCraft()
   craft.batchBtn:SetScript("OnEnter", function(self)
     local row = state.row
     if not row then return end
-    GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+    UI.Tip(self, "ANCHOR_BOTTOM")
     if ns.Tracker.InBatch(row.spellID) then
       GameTooltip:AddLine("In the batch")
       GameTooltip:AddLine("Click to take it out — nothing else changes.", 1, 1, 1, true)
@@ -2215,6 +2587,7 @@ local function BuildCraft()
   pbox:SetPoint("TOPRIGHT", -16, -194)
   pbox:SetHeight(32)
   Paint(pbox, C.panel, C.panel)
+  craft.pbox = pbox
   craft.perCraft = Text(pbox, 14, C.text)
   craft.perCraft:SetPoint("LEFT", 12, 0)
   craft.batch = Text(pbox, 14, C.text, "RIGHT")
@@ -2223,6 +2596,7 @@ local function BuildCraft()
   -- ---------------- quantity
   local minus = Button(craft, 28, 26, "−", 15)
   minus:SetPoint("TOPLEFT", 16, -236)
+  craft.minus = minus
   local box = CreateFrame("EditBox", nil, craft, "BackdropTemplate")
   box:SetSize(50, 26)
   box:SetPoint("LEFT", minus, "RIGHT", 5, 0)
@@ -2247,7 +2621,7 @@ local function BuildCraft()
   upTo:SetPoint("TOPRIGHT", -16, -236)
   upTo:SetScript("OnClick", function(self) if self.n and self.n > 0 then SetQty(self.n) end end)
   upTo:SetScript("OnEnter", function(self)
-    GameTooltip:SetOwner(self, "ANCHOR_TOP")
+    UI.Tip(self, "ANCHOR_TOP")
     GameTooltip:AddLine("Most crafts that each still make money")
     GameTooltip:AddLine(ns.AH.IsOpen() and "From the live listings." or "Open the auction house to read the real listings.", 1, 1, 1, true)
     GameTooltip:Show()
@@ -2259,6 +2633,7 @@ local function BuildCraft()
   local head = Text(craft, 11, C.accent)
   head:SetPoint("TOPLEFT", 16, -276)
   head:SetText("MATERIALS  |cffb5b9c2have / need|r")
+  craft.matHead = head
   local ROWW = CW - 32
   -- right edges inside a row: have/need, price; buttons take the last 96 px
   local COL = { have = ROWW - 96 - 6 - 54 - 6, price = ROWW - 96 - 6 }
@@ -2302,7 +2677,7 @@ local function BuildCraft()
     m.link = CreateFrame("Button", nil, m)
     m.link:SetPoint("TOPLEFT"); m.link:SetSize(COL.have - 60, 36)
     m.link:SetScript("OnEnter", function(self)
-      if m.data then GameTooltip:SetOwner(self, "ANCHOR_LEFT"); UI.SetItemQuiet(m.data.itemID); GameTooltip:Show() end
+      if m.data then UI.Tip(self, "ANCHOR_LEFT"); UI.SetItemQuiet(m.data.itemID, true); GameTooltip:Show() end
     end)
     m.link:SetScript("OnLeave", function() GameTooltip:Hide() end)
     m.link:SetScript("OnClick", function() if m.data and IsShiftKeyDown() then UI.ShiftLink(m.data.itemID) end end)
@@ -2314,7 +2689,7 @@ local function BuildCraft()
     m.haveBtn:SetScript("OnEnter", function(self)
       local mat = m.data
       if not mat then return end
-      GameTooltip:SetOwner(self, "ANCHOR_TOP")
+      UI.Tip(self, "ANCHOR_TOP")
       GameTooltip:AddDoubleLine("In your bags", mat.bags, 1, 1, 1, 1, 1, 1)
       if mat.have > mat.bags then GameTooltip:AddDoubleLine("In your bank", mat.have - mat.bags, 1, 1, 1, 0.55, 0.75, 1) end
       GameTooltip:AddDoubleLine("Needed", mat.need, 1, 1, 1, 1, 1, 1)
@@ -2357,7 +2732,7 @@ local function BuildCraft()
       local mat = m.data
       if mat and mat.vendor and mat.short > 0 then UI.LadderTooltip(self, mat)
       elseif mat and mat.alt and mat.short > 0 then
-        GameTooltip:SetOwner(self, "ANCHOR_TOP")
+        UI.Tip(self, "ANCHOR_TOP")
         GameTooltip:AddLine("The cheaper way")
         GameTooltip:AddLine(UI.MatSourceText(mat.alt, mat.itemID), 1, 1, 1, true)
         if mat.alt.kind == "de" then
@@ -2368,12 +2743,12 @@ local function BuildCraft()
         end
         GameTooltip:Show()
       elseif mat and mat.short > 0 and not ns.AH.IsOpen() and not mat.make then
-        GameTooltip:SetOwner(self, "ANCHOR_TOP")
+        UI.Tip(self, "ANCHOR_TOP")
         GameTooltip:AddLine("Buy at the auction house")
         GameTooltip:AddLine("Open the auction house and this button buys " .. mat.short .. " at the live price (quote first, then confirm).", 1, 1, 1, true)
         GameTooltip:Show()
       elseif mat and mat.short <= 0 and mat.fromBank == 0 then
-        GameTooltip:SetOwner(self, "ANCHOR_TOP"); GameTooltip:AddLine("You have enough"); GameTooltip:Show()
+        UI.Tip(self, "ANCHOR_TOP"); GameTooltip:AddLine("You have enough"); GameTooltip:Show()
       end
     end)
     m.buy:HookScript("OnLeave", function() GameTooltip:Hide() end)
@@ -2457,11 +2832,117 @@ local function BuildCraft()
 
   -- the materials list ends where the bottom area begins
   craft.matScroll:SetPoint("BOTTOMRIGHT", -16, 146)
+  -- in the bottom box a long status or "How to get it" may be cut: hover for all of it
+  local function Whole(fs)
+    local b = CreateFrame("Button", nil, craft)
+    b:SetAllPoints(fs)
+    b:SetScript("OnEnter", function(self)
+      local t = fs:GetText()
+      if not t or t == "" then return end
+      UI.Tip(self, "ANCHOR_TOP")
+      for line in t:gmatch("[^\n]+") do GameTooltip:AddLine(line, 1, 1, 1, true) end
+      GameTooltip:Show()
+    end)
+    b:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    b:Hide()
+    return b
+  end
+  craft.statusHover, craft.howtoHover = Whole(craft.status), Whole(craft.howto)
+  UI.craftBox = false -- (built in its tall shape; UI.CraftShape changes it)
+end
+
+-- ---------------------------------------------------------------- the recipe panel inside the bottom box
+-- The same panel in three columns (Moe, 2026-12-28): the recipe, next step and count | profit and what's left to buy |
+-- the materials. A recipe you don't know yet has How to get it in the middle, and its profit under the name.
+local BA, BB, BC = { x = 10, w = 350 }, { x = 372, w = 288 }, { x = 676 }
+function UI.CraftShape(b)
+  if UI.craftBox == b then return end
+  UI.craftBox = b
+  local c = craft
+  local function At(f, ...) f:ClearAllPoints(); f:SetPoint(...) end
+  local function Wide(f, x, y, side) At(f, "TOPLEFT", x, y); f:SetPoint("TOPRIGHT", -side, y) end
+  c.icon:SetSize(b and 42 or 46, b and 42 or 46)
+  At(c.icon, "TOPLEFT", b and BA.x or 16, b and -8 or -16)
+  At(c.close, "TOPRIGHT", b and -8 or -14, b and -6 or -16)
+  c.name:SetFont(FONT, b and 15 or 16, "")
+  if c.name.SetMaxLines then c.name:SetMaxLines(b and 1 or 2) end
+  c.name:SetWidth(b and BA.w - 50 or 0); c.sub:SetWidth(b and BA.w - 50 or 0)
+  At(c.name, "TOPLEFT", c.icon, "TOPRIGHT", b and 8 or 12, 0)
+  At(c.sub, "TOPLEFT", c.name, "BOTTOMLEFT", 0, b and -3 or -6)
+  if not b then c.name:SetPoint("RIGHT", c.close, "LEFT", -10, 0); c.sub:SetPoint("RIGHT", c.close, "LEFT", -10, 0) end
+  c.sub:SetSpacing(b and 1 or 2)
+  c.next:SetFont(FONT, b and 12 or 13, ""); c.next:SetWordWrap(b)
+  if c.next.SetMaxLines then c.next:SetMaxLines(b and 2 or 1) end
+  c.scan:SetFont(FONT, b and 11 or 12, "")
+  c.status:SetFont(FONT, b and 11 or 12, ""); c.status:SetSpacing(b and 0 or 3)
+  if c.status.SetMaxLines then c.status:SetMaxLines(b and 4 or 0) end
+  c.howto:SetFont(FONT, b and 11 or 12, ""); c.howto:SetSpacing(b and 2 or 3); c.howto:SetJustifyV(b and "TOP" or "BOTTOM")
+  if c.howto.SetMaxLines then c.howto:SetMaxLines(b and 9 or 0) end
+  c.combat:SetAlpha(b and 0 or 1) -- (beside the crafting window the craft buttons are in that one)
+  c.statusHover:SetShown(b); c.howtoHover:SetShown(b)
+  if b then
+    At(c.minus, "TOPLEFT", BA.x, -136)
+    At(c.matHead, "TOPLEFT", BC.x, -11)
+    At(c.matScroll, "TOPLEFT", BC.x, -30); c.matScroll:SetPoint("BOTTOMRIGHT", -20, 8)
+    return
+  end
+  -- the tall panel: as BuildCraft made it (UI.LayoutCraftBottom stacks the bottom part)
+  Wide(c.scan, 16, -110, 16)
+  Wide(c.nextBox, 16, -128, 16); c.nextBox:SetHeight(38)
+  c.profitHead:SetWidth(0); At(c.profitHead, "TOPLEFT", 16, -178)
+  Wide(c.pbox, 16, -194, 16); c.pbox:SetHeight(32)
+  At(c.perCraft, "LEFT", 12, 0); At(c.batch, "RIGHT", -12, 0)
+  At(c.minus, "TOPLEFT", 16, -236)
+  c.upTo:SetSize(150, 26); At(c.upTo, "TOPRIGHT", -16, -236)
+  At(c.matHead, "TOPLEFT", 16, -276); c.matHead:SetText("MATERIALS  |cffb5b9c2have / need|r")
+  At(c.matScroll, "TOPLEFT", 16, -294)
+  c.fill:SetSize(196, 32)
+  At(c.fillSub, "TOPLEFT", c.fillCost, "BOTTOMLEFT", 0, -3); c.fillSub:SetPoint("RIGHT", c.fill, "LEFT", -10, 0)
+  c.stop:SetSize(76, 32)
+  c.buyPattern:SetSize(262, 32); c.waypoint:SetSize(150, 32)
+  c.status:SetWidth(0)
+  At(c.status, "BOTTOMLEFT", 16, 14); c.status:SetPoint("BOTTOMRIGHT", -16, 14)
+  c.howto:SetWidth(0)
+  At(c.howtoHead, "BOTTOMLEFT", c.howto, "TOPLEFT", 0, 6)
+  for _, f in ipairs({ c.scan, c.nextBox, c.profitHead, c.upTo, c.fill, c.fillCost, c.fillSub }) do f:Show() end
+end
+
+-- what changes with the recipe (after UI.RefreshCraft filled everything in)
+function UI.LayoutCraftBox(row, matH)
+  local c, known = craft, row.known and true or false
+  local function At(f, x, y, w, h) f:ClearAllPoints(); f:SetPoint("TOPLEFT", x, y); if w then f:SetWidth(w) end if h then f:SetHeight(h) end end
+  for _, f in ipairs({ c.scan, c.nextBox, c.profitHead, c.upTo, c.fill, c.fillCost, c.fillSub }) do f:SetShown(known) end
+  c.bookHint:Hide()
+  c.perCraft:ClearAllPoints(); c.batch:ClearAllPoints()
+  if known then
+    At(c.nextBox, BA.x, -86, BA.w, 38)
+    c.profitHead:SetText(row.valueSrc == "vendor" and "PROFIT  |cffe2b54a(vendor)|r |cffb5b9c2pays more than the AH|r"
+      or ("PROFIT  |cff9a9da4(AH)|r |cffb5b9c2after 5% cut" .. ((row.depositLoss or 0) >= 0.5 and (" and |r|cffeb6161" .. Money(row.depositLoss) .. " deposits|r") or "|r")))
+    At(c.profitHead, BB.x, -8, BB.w)
+    At(c.pbox, BB.x, -24, BB.w, 46)
+    c.perCraft:SetPoint("TOPLEFT", 8, -6); c.batch:SetPoint("TOPLEFT", 8, -26)
+    At(c.upTo, BB.x, -80, BB.w, 26)
+    At(c.scan, BB.x, -116, BB.w)
+    At(c.fillCost, BB.x, -148, BB.w); At(c.fillSub, BB.x, -168, BB.w)
+    At(c.fill, BB.x, -194, BB.w, 32)
+  else
+    At(c.pbox, BA.x, -86, BA.w, 38)
+    c.perCraft:SetPoint("LEFT", 8, 0); c.batch:SetPoint("RIGHT", -8, 0)
+    At(c.howtoHead, BB.x, -8)
+    At(c.howto, BB.x, -22, BB.w)
+    At(c.waypoint, BB.x, -170, BB.w, 26)
+    At(c.buyPattern, BB.x, -200, BB.w, 26)
+  end
+  At(c.status, BA.x, -172, BA.w)
+  At(c.stop, BA.x + BA.w - 60, -136, 60, 26)
+  -- four materials show at once: say so when there's more
+  local more = matH - 3 > BOX.H - 38
+  c.matHead:SetText("MATERIALS  |cffb5b9c2have / need" .. (more and "  ·  scroll for more" or "") .. "|r")
 end
 
 function UI.LadderTooltip(owner, mat)
   if not mat then return end
-  GameTooltip:SetOwner(owner, "ANCHOR_TOP")
+  UI.Tip(owner, "ANCHOR_TOP")
   GameTooltip:AddLine(ItemName(mat.itemID))
   local ladder = ns.AH.ladders[mat.itemID]
   if mat.makeUnit and (mat.buyUnit or mat.vendor) then
@@ -2501,8 +2982,8 @@ function UI.LadderTooltip(owner, mat)
     if mat.avg then GameTooltip:AddDoubleLine("Your " .. mat.short .. " average", Money(mat.avg), 1, 1, 1, 1, 1, 1) end
     if mat.notEnough then GameTooltip:AddLine("Not enough listed for this many", 0.92, 0.38, 0.38) end
   else
-    local src = ({ AH = "your last scan", vendor = "a merchant", make = "crafting it yourself" })[mat.src] or "no price"
-    GameTooltip:AddLine("Estimate from " .. src, 1, 1, 1)
+    local src = ({ AH = "your last scan", vendor = "a merchant", make = "crafting it yourself" })[mat.src]
+    GameTooltip:AddLine(src and ("Estimate from " .. src) or "No price for it yet — scan the AH", 1, 1, 1)
     if mat.src == "AH" then GameTooltip:AddLine("Open the auction house for the real listings.", 0.6, 0.6, 0.6, true) end
   end
   GameTooltip:Show()
@@ -2530,7 +3011,7 @@ function UI.RefreshCraft()
   craft.icon.tex:SetTexture(ns.Engine.RecipeIcon(row))
   craft.name:SetText(RowName(row) .. (row.yield > 1 and (" x" .. row.yield) or ""))
   craft.name:SetTextColor(unpack(DIFF[row.color] or C.text))
-  local bracket, word = SaleBracket(row.sale)
+  local bracket, word = SaleBracket(row)
   local srcText = ({ sold = "your avg sale", AH = "AH", vendor = "merchant" })[row.valueSrc] or "?"
   local sub = string.format("%d%% skill-up · sells for %s (%s)\n%s — %s", math.floor(row.chance * 100 + 0.5), Money(row.unitValue), srcText, bracket, word)
   local st = row.itemID and ns.Sales.Stock(row.itemID)
@@ -2557,7 +3038,7 @@ function UI.RefreshCraft()
   if row.valueSrc == "vendor" then
     craft.profitHead:SetText("PROFIT  |cffe2b54a(vendor)|r |cffb5b9c2sell to a vendor — pays more than the AH|r")
   else
-    craft.profitHead:SetText("PROFIT  |cff9a9da4(AH)|r |cffb5b9c2after the 5% cut" .. ((plan.depositLoss or 0) > 0
+    craft.profitHead:SetText("PROFIT  |cff9a9da4(AH)|r |cffb5b9c2after the 5% cut" .. ((row.depositLoss or 0) >= 0.5
       and (" and |r|cffeb6161" .. Money(row.depositLoss) .. " lost deposits each|r") or "|r"))
   end
   local per = plan.perCraft
@@ -2589,7 +3070,7 @@ function UI.RefreshCraft()
     local met = ns.Engine.StationMet(row.spellID, row.station)
     nextStep = nextStep .. (met == true and ("  |cff66d17a" .. row.station.name .. " nearby|r")
       or met == false and ("  |cffeb6161No " .. row.station.name .. " nearby|r")
-      or ("  |cfff5cc55Needs a " .. row.station.name .. " nearby|r"))
+      or ("  |cfff5cc55Needs " .. ns.A(row.station.name) .. " nearby|r"))
   end
   craft.next:SetText(nextStep)
   craft.next:ClearAllPoints()
@@ -2673,10 +3154,10 @@ function UI.RefreshCraft()
       else
         m.note:Hide()
       end
-      rowH = math.max(46, rowH + 10)
+      rowH = math.max(UI.bottom and 40 or 46, rowH + 10) -- (the bottom box: four of them fit)
       m:SetHeight(rowH)
       m:ClearAllPoints(); m:SetPoint("TOPLEFT", 0, -matY)
-      matY = matY + rowH + 5
+      matY = matY + rowH + (UI.bottom and 3 or 5)
       local tint = ({ have = C.row, bank = { 0.12, 0.16, 0.24, 1 }, make = { 0.14, 0.20, 0.16, 1 }, vendor = { 0.12, 0.16, 0.24, 1 }, green = { 0.14, 0.22, 0.16, 1 }, yellow = { 0.25, 0.22, 0.12, 1 }, red = { 0.27, 0.13, 0.13, 1 } })[mat.state] or C.row
       m:SetBackdropColor(unpack(tint))
       -- buttons: one wide button, or [Buy][Make] for mats you can do either way
@@ -2804,7 +3285,7 @@ function UI.RefreshCraft()
   craft.status:SetText(status .. ((status ~= "" and vendorLine ~= "") and "\n" or "") .. vendorLine)
   -- materials list: room for its rows, and it stops above the How to get it box
   craft.matContent:SetHeight(math.max(1, matY))
-  UI.LayoutCraftBottom()
+  if UI.bottom then UI.LayoutCraftBox(row, matY) else UI.LayoutCraftBottom() end
   -- a new recipe starts at the top of its materials; the same recipe keeps your scroll, but never
   -- past the end (a shorter list used to leave the view scrolled past every row: blank box)
   if craft.matSpell ~= row.spellID then
@@ -2929,13 +3410,19 @@ function UI.UpdatePatternButton(row)
   b:Enable()
 end
 
+-- said when the purchase went through, not when you clicked
+ns.On("Purchased", function(itemID)
+  if not itemID or itemID ~= UI.patternBuying then return end
+  UI.patternBuying = nil
+  ns.Print("Pattern bought — it goes to your mailbox. Learn it and the lists update.")
+end)
 function UI.BuyPatternClicked()
   local row = state.row
   local learn = row and row.learn
   if not (learn and learn.itemID) then return end
   local p = ns.AH.purchase
   if p and p.itemID == learn.itemID then
-    if p.stage == "confirm" then ns.AH.Confirm(); ns.Print("Pattern bought — it goes to your mailbox. Learn it and the lists update.") end
+    if p.stage == "confirm" then UI.patternBuying = learn.itemID; ns.AH.Confirm() end
     return
   end
   if not p then ns.AH.StartBuy(learn.itemID, 1, craft.buyPattern.price) end
@@ -3138,10 +3625,63 @@ local function DockTarget()
   if _G.TradeSkillFrame and TradeSkillFrame:IsShown() then return TradeSkillFrame end
 end
 
+function UI.BookWindow() return DockTarget() end
+
+-- Opened from the batch block, the crafting window is there to craft: the list stays closed (UI.craftOnly) and a
+-- "Show recipes" button hangs under the window's left corner. Opened any other way (K…), the list opens beside it.
+local tab
+function UI.PlaceRecipesTab()
+  if not (tab and tab:IsShown()) then return end
+  local target = DockTarget()
+  local l, b = target and target:GetLeft(), target and target:GetBottom()
+  if not (UI.craftOnly and l and b) then tab:Hide() return end
+  local ts, s = target:GetEffectiveScale() or 1, tab:GetEffectiveScale() or 1
+  tab:ClearAllPoints()
+  -- by position, not anchored to the window; inside its bottom edge if there's no room under it
+  tab:SetPoint("TOPLEFT", UIParent, "BOTTOMLEFT", (l * ts) / s + 8, math.max((b * ts) / s - 2, 30))
+end
+function UI.ShowRecipesTab()
+  if not tab then
+    tab = Button(UIParent, 130, 28, "« Show recipes", 13)
+    tab:SetFrameStrata("HIGH")
+    tab:SetTint(C.accent)
+    tab:SetScript("OnClick", function() UI.ShowRecipes() end)
+    tab:SetScript("OnEnter", function(self)
+      GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+      GameTooltip:AddLine("Show recipes")
+      GameTooltip:AddLine("Opens the Moe Money Crafts list: what pays, what gives skill-ups, and + Batch.", 1, 1, 1, true)
+      GameTooltip:Show()
+    end)
+    tab:SetScript("OnLeave", function(self) self:SetBackdropBorderColor(unpack(C.accent)); GameTooltip:Hide() end)
+    UI.recipesTab = tab
+  end
+  tab:SetScale(ns.Scale())
+  tab:Show()
+  UI.PlaceRecipesTab()
+end
+function UI.ShowRecipes()
+  UI.craftOnly = nil
+  if tab then tab:Hide() end
+  UI.Dock()
+end
+
 -- craft panel: right of the list when floating; left of it when docked (or on top of it if
 -- there isn't room on screen to the left)
+-- beside the crafting window, by position: x (its left edge), top and height, in f's own units; + a key that says if it moved
+local function BesideBook(f)
+  local target = UI.dockTarget
+  local l, t, b = target and target.GetLeft and target:GetLeft(), target and target.GetTop and target:GetTop(), target and target.GetBottom and target:GetBottom()
+  if not (l and t and b) then return end
+  local ts, ms = target:GetEffectiveScale() or 1, f:GetEffectiveScale() or 1
+  -- a batch across the top of the screen: start under it, not on it (Moe, 2026-12-28)
+  local block = ns.Tracker and ns.Tracker.BlockBottom and ns.Tracker.BlockBottom()
+  if block and block < t * ts and block - 4 > b * ts + 200 * ms then t = (block - 4) / ts end
+  return l * ts / ms - 6, t * ts / ms, math.max(200, (t - b) * ts / ms), string.format("%.1f %.1f %.1f %.3f", l * ts, t * ts, b * ts, ms)
+end
+
 function UI.PlaceCraft()
   if not craft then return end
+  UI.CraftShape(UI.bottom)
   craft:ClearAllPoints()
   if UI.docked then
     -- one panel, two views: the recipe details replace the list in the same spot
@@ -3172,7 +3712,10 @@ function UI.JumpToRecipe(row, auto)
       st.selectedID, st.selectedUnlearned, st.planOpen = row.spellID, nil, nil
       win.Render()
     end)
-    if ok then return true end
+    if ok then
+      if auto and UI.ResetBookFollow then UI.ResetBookFollow() end -- (we picked it, not you: the list stays where it is)
+      return true
+    end
   end
   if C_TradeSkillUI.OpenRecipe and not auto then
     return (pcall(C_TradeSkillUI.OpenRecipe, row.spellID))
@@ -3186,26 +3729,52 @@ end
 -- closed with K. So: copy its position, and follow it when it moves (out of combat).
 local function PlaceDocked()
   local target = UI.dockTarget
-  if not (main and UI.docked and target and target.GetLeft) or InCombatLockdown() then return end
-  local l, t, b = target:GetLeft(), target:GetTop(), target:GetBottom()
-  if not (l and t and b) then return end
-  local ts, ms = target:GetEffectiveScale() or 1, main:GetEffectiveScale() or 1
-  local key = string.format("%.1f %.1f %.1f %.3f", l * ts, t * ts, b * ts, ms)
-  if key == UI.dockKey then return end
+  if not (main and UI.docked and target) or InCombatLockdown() or UI.moving then return end
+  if UI.bottom then
+    -- its own spot at the bottom, centered (clear of the chat): it doesn't follow the crafting window
+    local p, w, h = ns.db.boxPos, ScreenSize()
+    local us, ms = UIParent:GetEffectiveScale() or 1, main:GetEffectiveScale() or 1
+    local x, y = p and p.x or w * 0.5, p and p.y or h * 0.146
+    local key = string.format("box %.1f %.1f %.3f", x * us, y * us, ms)
+    if key ~= UI.dockKey then
+      UI.dockKey = key
+      main:ClearAllPoints()
+      main:SetPoint("BOTTOM", UIParent, "BOTTOMLEFT", x * us / ms, y * us / ms)
+      main:SetWidth(BOX.W); main:SetHeight(BOX.H)
+    end
+    return
+  end
+  local x, y, h, key = BesideBook(main)
+  if not x or key == UI.dockKey then return end
   UI.dockKey = key
   main:ClearAllPoints()
-  main:SetPoint("TOPRIGHT", UIParent, "BOTTOMLEFT", l * ts / ms - 6, t * ts / ms)
-  main:SetHeight(math.max(200, (t - b) * ts / ms)) -- same height as the book
+  main:SetPoint("TOPRIGHT", UIParent, "BOTTOMLEFT", x, y)
+  main:SetWidth(W); main:SetHeight(h) -- same height as the book
 end
 UI.PlaceDocked = PlaceDocked
+
+-- the profession the game's window was last on. Every craft makes the game update its recipes: only a real switch there
+-- moves our list, so you can look through another profession while a batch is being made (Moe, 2026-12-29)
+local bookLine
+local function FollowLine(line)
+  if not line or line == bookLine then return false end
+  bookLine = line
+  if line == state.line then return false end
+  state.line = line
+  return true
+end
 
 function UI.Dock()
   if ns.db.dock == false then return end
   if Busy("dock", UI.Dock) then return end
   local target = DockTarget()
   if not target then return end
+  -- (the box at the bottom isn't in the way of crafting: it opens either way. Enchanting's tabs use the tall list)
+  if UI.craftOnly and (ns.db.box == false or ns.Professions.openLine == ns.Enchant.LINE) then UI.ShowRecipesTab() return end
+  UI.craftOnly = nil
   if not main then BuildMain() end
   local wasShown = main:IsShown() and not UI.docked
+  if not (UI.docked and main:IsShown()) then bookLine = nil end -- just opened: start on the profession it's on
   UI.docked = true
   UI.dockedAt = GetTime()
   if UI.ResetBookFollow then UI.ResetBookFollow() end
@@ -3213,11 +3782,11 @@ function UI.Dock()
   UI.dockWasOpen = wasShown
   UI.dockKey = nil
   PlaceDocked()
-  if ns.Professions.openLine then state.line = ns.Professions.openLine end
+  FollowLine(ns.Professions.openLine)
   UI.PlaceCraft()
   if not main:IsShown() then
     main:Show()
-    ns.Prices.Invalidate(); ns.Sales.Invalidate(); ns.Engine.Invalidate()
+    ns.Prices.CatchUp(); ns.Sales.Invalidate(); ns.Engine.Invalidate()
   end
   UI.Refresh()
   if not ns.db.welcomed then UI.ShowWelcome() end
@@ -3269,6 +3838,7 @@ follow:SetScript("OnUpdate", function(self, elapsed)
   if self.t < 0.3 then return end
   self.t = 0
   if UI.docked then pcall(UI.FollowBook); pcall(PlaceDocked) end
+  pcall(UI.PlaceRecipesTab)
 end)
 
 function UI.Undock()
@@ -3279,22 +3849,67 @@ function UI.Undock()
   UI.dockTarget = nil
   UI.dockKey = nil
   if main then
+    local wasBox = UI.bottom
+    UI.moving = nil
+    UI.SetShape()
     main:ClearAllPoints()
     main:SetSize(W, H)
     local pos = ns.db.window
     if pos and pos.point then main:SetPoint(pos.point, UIParent, pos.relPoint, pos.x, pos.y)
     else main:SetPoint("CENTER", UIParent, "CENTER", -200, 40) end
-    if UI.dockWasOpen then UI.PlaceCraft() else main:Hide() end
+    if UI.dockWasOpen then
+      UI.PlaceCraft()
+      if wasBox then UI.Refresh() end
+    else main:Hide() end
   end
 end
 
--- wait a moment after the window opens so Naowh's window (if any) has taken over
-ns.RegisterEvent("TRADE_SKILL_SHOW", function() C_Timer.After(0.5, UI.Dock) end)
-ns.RegisterEvent("TRADE_SKILL_CLOSE", function() UI.Undock() end)
-ns.On("DataChanged", function(what)
-  if what == "recipes" and UI.docked and ns.Professions.openLine and ns.Professions.openLine ~= state.line then
-    state.line = ns.Professions.openLine -- switched profession while docked
+-- as soon as the window it goes beside is there and the game says which profession it is; Naowh's window (if any) takes
+-- over a moment after the game's. Half a second at most, then beside whatever is open.
+local dockTry = 0
+local function DockSoon(check, before)
+  dockTry = dockTry + 1
+  local mine, tries = dockTry, 0
+  local function Try()
+    if mine ~= dockTry then return end
+    tries = tries + 1
+    local prof = _G.NaowhForever and _G.NaowhForever.Professions
+    local target = DockTarget()
+    local there = target and (not prof or (type(prof.State) == "table" and target == prof.State.frame))
+    if tries < 10 and not (there and ns.Professions.ReadOpenLine()) then C_Timer.After(0.05, Try) return end
+    if check and not check() then return end
+    if before then before() end
+    UI.Dock()
   end
+  C_Timer.After(0.05, Try)
+end
+UI.DockSoon = DockSoon
+ns.RegisterEvent("TRADE_SKILL_SHOW", function()
+  DockSoon(nil, function()
+    if ns.db.dock ~= false and not UI.docked and ns.Tracker and ns.Tracker.OpenedBook() then UI.craftOnly = true end
+  end)
+end)
+-- another profession in the same window: its list at once, not when its recipes have been read
+ns.RegisterEvent("TRADE_SKILL_DATA_SOURCE_CHANGED", function()
+  if not UI.docked then return end
+  if FollowLine(ns.Professions.ReadOpenLine()) then UI.Refresh() end
+end)
+-- the window is made ahead of time, hidden, a while after login: making it takes longer than filling it in
+local function MakeAhead()
+  if main then return end
+  if InCombatLockdown() then C_Timer.After(5, MakeAhead) return end
+  BuildMain()
+  main:Hide()
+end
+ns.On("Init", function() C_Timer.After(4, MakeAhead) end)
+ns.RegisterEvent("TRADE_SKILL_CLOSE", function()
+  dockTry = dockTry + 1 -- (closed again before ours was up)
+  UI.craftOnly = nil
+  if tab then tab:Hide() end
+  UI.Undock()
+end)
+ns.On("DataChanged", function(what)
+  if what == "recipes" and UI.docked then FollowLine(ns.Professions.openLine) end -- switched profession while docked
 end)
 ns.On("DockToggle", function()
   ns.db.dock = (ns.db.dock == false)
@@ -3500,7 +4115,7 @@ local function FillVendorRow(r, f)
   r.name:SetText(ItemName(f.itemID) .. (f.n and ("  |cffffffff×" .. f.n .. "|r") or "") .. "  |cff66d17a+" .. Money(f.total) .. "|r")
   r.name:SetTextColor(unpack(C.text))
   local mins = math.max(1, math.floor(f.secs / 60 + 0.5))
-  r.sub:SetText("+" .. Money(f.each) .. " each · pays while " .. ItemName(f.mainID) .. " ≤ " .. Money(f.breakEven) .. " · ~" .. mins .. " min"
+  r.sub:SetText("+" .. Money(f.each) .. " each · pays while " .. ItemName(f.mainID) .. " is " .. Money(f.breakEven) .. " or less" .. " · ~" .. mins .. " min"
     .. (f.skillUp and " · |cff66d17a+skill|r" or "") .. (f.live and "" or " · |cff9a9da4last scan|r"))
   r.profit:Hide(); r.bracket:Hide()
   r.dealBtn:SetLabel(f.n and ("|cff66d17aMake " .. f.n .. "|r") or "|cff8a8d94Check live|r")
@@ -3574,7 +4189,7 @@ local function FillDeRow(r, d)
     r.icon:SetTexture(ns.GetItemIcon(d.itemID))
     r.name:SetText(ItemName(d.itemID))
     r.name:SetTextColor(unpack(C.dim))
-    r.sub:SetText("|cff9a9da4not worth it · buy " .. ns.FormatMoney(d.price, true) .. " → worth " .. ns.FormatMoney(d.value, true) .. "|r")
+    r.sub:SetText("|cff9a9da4not worth it · buy " .. ns.FormatMoney(d.price, true) .. " » worth " .. ns.FormatMoney(d.value, true) .. "|r")
     r.profit:SetText(SignedMoney(d.profit)); r.profit:SetTextColor(unpack(d.profit >= 0 and C.dim or C.bad))
     r.bracket:SetText("|cff9a9da4close · " .. math.floor(d.margin * 100 + 0.5) .. "%|r")
     r.profit:Show(); r.bracket:Show(); r.dealBtn:Hide()
@@ -3588,7 +4203,7 @@ local function FillDeRow(r, d)
   if qc then r.name:SetTextColor(qc.r, qc.g, qc.b) else r.name:SetTextColor(unpack(C.text)) end
   local L = ns.AH.IsOpen() and d.checked and UI.DeLive(d) -- live only for a row you clicked Buy on
   if L and L.n > 0 then
-    r.sub:SetText("|cff66d17a" .. L.n .. " listed ≤ " .. ns.FormatMoney(d.maxBuy, true) .. "|r · cheapest " .. ns.FormatMoney(L.cheapest, true) .. " · worth " .. ns.FormatMoney(d.value, true))
+    r.sub:SetText("|cff66d17a" .. L.n .. " listed at up to " .. ns.FormatMoney(d.maxBuy, true) .. "|r · cheapest " .. ns.FormatMoney(L.cheapest, true) .. " · worth " .. ns.FormatMoney(d.value, true))
     r.profit:SetText(SignedMoney(L.profit)); r.profit:SetTextColor(unpack(L.profit >= 0 and C.good or C.bad))
     r.bracket:SetText("|cff66d17alive|r")
   elseif L then
@@ -3596,7 +4211,7 @@ local function FillDeRow(r, d)
     r.profit:SetText(SignedMoney(d.profit)); r.profit:SetTextColor(unpack(C.dim))
     r.bracket:SetText("|cff9a9da4gone|r")
   else
-    r.sub:SetText("buy " .. ns.FormatMoney(d.price, true) .. " → worth " .. ns.FormatMoney(d.value, true) .. " · " .. DeShort(d.de))
+    r.sub:SetText("buy " .. ns.FormatMoney(d.price, true) .. " » worth " .. ns.FormatMoney(d.value, true) .. " · " .. DeShort(d.de))
     r.profit:SetText(SignedMoney(d.profit)); r.profit:SetTextColor(unpack(C.good))
     r.bracket:SetText((d.de.flooded and "|cfff5cc55flooded|r · " or "") .. math.floor(d.margin * 100 + 0.5) .. "% · last scan")
   end
@@ -3616,7 +4231,7 @@ local function FillDeRow(r, d)
 end
 function UI.DeTooltip(owner, d)
   GameTooltip:SetOwner(owner, "ANCHOR_RIGHT")
-  UI.SetItemQuiet(d.itemID)
+  UI.SetItemQuiet(d.itemID, true)
   GameTooltip:AddLine(" ")
   GameTooltip:AddLine("Moe Money Crafts — disenchant", 0.89, 0.71, 0.29)
   GameTooltip:AddLine("Disenchants into (item level " .. (d.de.ilvl or "?") .. ") — mats at their usual low, after the 5% cut:", 1, 1, 1, true)
@@ -3655,7 +4270,7 @@ function UI.DeTooltip(owner, d)
     for i, t in ipairs(ladder.tiers) do
       if i > 6 then GameTooltip:AddLine("  …", 0.6, 0.6, 0.6) break end
       local ok = t.price <= d.maxBuy
-      GameTooltip:AddDoubleLine((ok and "|cff66d17a" or "") .. Money(t.price) .. (ok and "  ← pays|r" or ""), "×" .. t.qty, 1, 1, 1, 0.8, 0.8, 0.8)
+      GameTooltip:AddDoubleLine((ok and "|cff66d17a" or "") .. Money(t.price) .. (ok and "  « pays|r" or ""), "×" .. t.qty, 1, 1, 1, 0.8, 0.8, 0.8)
     end
   end
   GameTooltip:AddLine(" ")
@@ -3854,7 +4469,7 @@ function UI.PatternTooltip(owner, d)
   else
     GameTooltip:AddLine("You can learn it now (" .. ns.Professions.Name(d.line) .. " " .. d.skill .. ").", 0.4, 0.82, 0.48, true)
   end
-  if d.spec and d.specOpen then GameTooltip:AddLine("Only a " .. d.spec.name .. " can learn it — " .. UI.SpecNeeds(d.spec) .. ".", 0.96, 0.8, 0.33, true) end
+  if d.spec and d.specOpen then GameTooltip:AddLine("Only " .. ns.A(d.spec.name) .. " can learn it — " .. UI.SpecNeeds(d.spec) .. ".", 0.96, 0.8, 0.33, true) end
   if d.owned then GameTooltip:AddLine("You already have one in your bags — right-click it to learn it.", 0.55, 0.75, 1, true) end
   UI.AddWhoKnows(GameTooltip, d.line, d.spellID)
   GameTooltip:AddLine("Click: search it on the auction house.", 0.6, 0.6, 0.6, true)
@@ -3946,7 +4561,7 @@ function UI.CrateTooltip(owner, c)
       GameTooltip:AddLine("Or make it: mats ≈ " .. (mk.cost and ns.FormatMoney(mk.cost, true) or (mk.each and ns.FormatMoney(mk.each, true)) or "?")
         .. " — you know the recipe (" .. prof .. ").", 0.4, 0.82, 0.48, true)
     else
-      GameTooltip:AddLine("A " .. prof .. " recipe makes it" .. (mk.each and (" (mats ≈ " .. ns.FormatMoney(mk.each, true) .. " each)") or "") .. " — this character doesn't know it.", 0.6, 0.6, 0.6, true)
+      GameTooltip:AddLine((ns.A(prof):gsub("^a", "A")) .. " recipe makes it" .. (mk.each and (" (mats ≈ " .. ns.FormatMoney(mk.each, true) .. " each)") or "") .. " — this character doesn't know it.", 0.6, 0.6, 0.6, true)
     end
   end
   if c.cratePrice and not c.writ then GameTooltip:AddLine("An empty crate sells for about " .. ns.FormatMoney(c.cratePrice, true) .. " on your last scan.", 0.6, 0.6, 0.6, true) end
@@ -4145,20 +4760,22 @@ local function BuildReport()
   local close = Button(report, 22, 22, "×", 14)
   close:SetPoint("TOPRIGHT", -8, -8)
   close:SetScript("OnClick", function() report:Hide() end)
+  report.incoming = IncomingLine(report)
+  report.incoming:SetPoint("TOPLEFT", 12, -29)
   report.sub = Text(report, 11, C.dim)
-  report.sub:SetPoint("TOPLEFT", 12, -30)
+  report.sub:SetPoint("TOPLEFT", 12, -50)
   report.sub:SetPoint("RIGHT", -12, 0)
   -- column headers (skill brackets)
   report.heads = {}
   for i, b in ipairs(ns.Engine.REPORT_BANDS) do
     local h = Text(report, 12, C.dim, "CENTER")
-    h:SetPoint("TOPLEFT", 12 + NAMEW + (i - 1) * COLW, -52)
+    h:SetPoint("TOPLEFT", 12 + NAMEW + (i - 1) * COLW, -72)
     h:SetWidth(COLW); h:SetText(b[3])
     report.heads[i] = h
   end
   report.rows = {}
   for r, line in ipairs(ns.Engine.REPORT_LINES) do
-    local y = -72 - (r - 1) * ROWH
+    local y = -92 - (r - 1) * ROWH
     local row = { line = line }
     row.name = Text(report, 13, C.text)
     row.name:SetPoint("TOPLEFT", 12, y - 4)
@@ -4183,13 +4800,13 @@ local function BuildReport()
   report.foot:SetPoint("RIGHT", -12, 0)
   report.foot:SetWordWrap(true)
   GuildButtons(report)
-  report.gridH = 72 + #ns.Engine.REPORT_LINES * ROWH + 44 + 28
+  report.gridH = 92 + #ns.Engine.REPORT_LINES * ROWH + 44 + 28
   report:SetSize(RW, report.gridH)
 
   -- list view (click a box): the best recipes of that profession + bracket, where to learn each,
   -- and the skill it needs
   local list = CreateFrame("Frame", nil, report)
-  list:SetPoint("TOPLEFT", 0, -50); list:SetPoint("BOTTOMRIGHT", 0, 30)
+  list:SetPoint("TOPLEFT", 0, -70); list:SetPoint("BOTTOMRIGHT", 0, 30)
   list:Hide()
   report.list = list
   report.back = Button(report, 70, 22, "« Back", 12)
@@ -4331,7 +4948,7 @@ function UI.ShowReportList(line, band)
   end
   list:Show()
   report.back:Show()
-  report:SetHeight(50 + n * 36 + 40)
+  report:SetHeight(70 + n * 36 + 40)
   report.foot:SetText("Click a vendor/quest recipe for a waypoint · shift-click to paste the pattern")
 end
 
@@ -4408,12 +5025,20 @@ function UI.ShowReport(anchor)
   if anchor then
     local room = (anchor:GetLeft() or 0) * (anchor:GetEffectiveScale() or 1)
     local need = (report:GetWidth() or RW) * (report:GetEffectiveScale() or 1) + 8
-    if room >= need then report:SetPoint("TOPRIGHT", anchor, "TOPLEFT", -6, 0)
-    else report:SetPoint("TOPLEFT", anchor, "TOPRIGHT", 60, 0) end
+    -- (under the batch across the top of the screen, if the window reaches up behind it)
+    local block, drop = ns.Tracker and ns.Tracker.BlockBottom and ns.Tracker.BlockBottom(), 0
+    local top = (anchor:GetTop() or 0) * (anchor:GetEffectiveScale() or 1)
+    if block and block < top then drop = (block - 4 - top) / (report:GetEffectiveScale() or 1) end
+    if room >= need then report:SetPoint("TOPRIGHT", anchor, "TOPLEFT", -6, drop)
+    else report:SetPoint("TOPLEFT", anchor, "TOPRIGHT", 60, drop) end
   else report:SetPoint("CENTER", UIParent, "CENTER", 0, 60) end
   report:Show()
+  report.incoming:Update()
   if UI.reportListing then UI.ShowReportGrid() else UI.RefreshReport() end
 end
+ns.On("DataChanged", function(what)
+  if what == "owned" and report and report:IsShown() then report.incoming:Update() end
+end)
 function UI.ToggleReport()
   if report and report:IsShown() then report:Hide() else UI.ShowReport() end
 end
@@ -4452,9 +5077,7 @@ local function HookProfessionsBook()
     end)
     page:HookScript("OnHide", function()
       if report then report:Hide() end
-      C_Timer.After(0.5, function()
-        if _G.ProfessionsFrame and _G.ProfessionsFrame:IsShown() and not page:IsShown() and UI.Dock then UI.Dock() end
-      end)
+      UI.DockSoon(function() return _G.ProfessionsFrame and _G.ProfessionsFrame:IsShown() and not page:IsShown() end)
     end)
     _G.ProfessionsFrame:HookScript("OnHide", function() if report and UI.reportFromBook then report:Hide() end end)
     if page:IsShown() and _G.ProfessionsFrame:IsShown() then UI.ShowReport(BookAnchor(_G.ProfessionsFrame)) end
@@ -4488,7 +5111,7 @@ function UI.AtTrainer(line)
   if craft then craft:Hide() end
   if not main:IsShown() then
     main:Show()
-    ns.Prices.Invalidate(); ns.Sales.Invalidate(); ns.Engine.Invalidate()
+    ns.Prices.CatchUp(); ns.Sales.Invalidate(); ns.Engine.Invalidate()
   end
   UI.Refresh()
 end
@@ -4515,29 +5138,45 @@ function UI.Toggle()
   if Busy("toggle", UI.Toggle) then ns.Print("Moe Money Crafts opens/closes as soon as combat ends.") return end
   if not main then BuildMain() end
   if main:IsShown() then main:Hide() return end
+  if UI.craftOnly and DockTarget() then UI.ShowRecipes() return end
   state.line = state.line or (ns.db.window and ns.db.window.line)
   state.tab = (ns.db.window and ns.db.window.tab) or state.tab
   if state.tab == "deals" then state.tab = "skillups" end -- Deals moved to the auction house panel
   main:Show()
-  ns.Prices.Invalidate(); ns.Sales.Invalidate(); ns.Engine.Invalidate()
+  ns.Prices.CatchUp(); ns.Sales.Invalidate(); ns.Engine.Invalidate()
   UI.Refresh()
   if not ns.db.welcomed then UI.ShowWelcome() end
 end
 function UI.IsShown() return main and main:IsShown() end
 
 ns.On("Toggle", UI.Toggle)
-ns.On("SizeChanged", function()
-  if main then main:SetScale(ns.Scale()) end
-end)
+local function Rescale()
+  if not main or Busy("scale", Rescale) then return end -- (it holds a secure button: can't change in combat)
+  main:SetScale(UI.WindowScale())
+  UI.PlaceDocked()
+end
+ns.On("SizeChanged", function() Rescale() end)
 ns.On("Welcome", function() if not UI.IsShown() then UI.Toggle() end UI.ShowWelcome() end)
 ns.On("ResetWindow", function()
-  if main then main:ClearAllPoints(); main:SetPoint("CENTER", UIParent, "CENTER", -200, 40) end
+  ns.db.boxPos = nil
+  ns.StockWindow.ResetPlace()
+  if UI.docked then
+    UI.dockKey = nil
+    if main and not Busy("center", UI.PlaceDocked) then UI.PlaceDocked() end
+    ns.db.tracker = nil
+    if ns.Tracker and ns.Tracker.DefaultPosition then ns.Tracker.DefaultPosition() end
+    return
+  end
+  local function Center() main:ClearAllPoints(); main:SetPoint("CENTER", UIParent, "CENTER", -200, 40) end
+  if main and not Busy("center", Center) then Center() end
   ns.db.tracker = nil
   if ns.Tracker and ns.Tracker.DefaultPosition then ns.Tracker.DefaultPosition() end
 end)
 
 local refreshSoon = ns.Debounce(0.3, function() UI.Refresh() end)
 ns.On("DataChanged", function() if UI.IsShown() then refreshSoon() end end)
+-- the batch changed from its own window: "In batch" on the cards of the bottom box follows
+function UI.BatchChanged() ns.StockWindow.BatchChanged(); if UI.IsShown() and UI.bottom then refreshSoon() end end
 ns.On("LadderUpdated", function()
   if craft and craft:IsShown() then UI.RefreshCraft() end
 end)
@@ -4549,6 +5188,7 @@ ns.On("AHChanged", function()
   if craft and craft:IsShown() then SearchMats() end
 end)
 ns.RegisterEvent("GET_ITEM_INFO_RECEIVED", function()
+  ns.Engine.ItemLoaded()
   if UI.waitingForItems and UI.IsShown() then refreshSoon() end
 end)
 
@@ -4600,6 +5240,7 @@ function UI.RefreshShop()
   end
   main.shop:ClearAllPoints(); main.shop:SetPoint("TOPLEFT", 14, y); main.shop:Show()
   local offers = X.Offers()
+  UI.EnsureRows(#offers) -- (an enchanter can know more than the usual 50 rows)
   main.shop.open:SetLabel(X.open and "Close shop" or "|cff66d17aOpen shop|r")
   main.shop.state:SetText(X.open and "|cff66d17aShop open|r" or "Shop closed")
   for i, fb in ipairs(main.shop.fees) do
@@ -4751,6 +5392,12 @@ end
 -- Level up cards are taller (3 lines, full width) — these put a row back to the normal list layout
 local function ResetRow(r)
   if not r.custom then return end
+  if r.tall then
+    r.tall = nil
+    r.icon:SetSize(32, 32)
+    r.bracket:ClearAllPoints(); r.bracket:SetPoint("BOTTOMRIGHT", -10, 7)
+    r.line3:SetFont(STANDARD_TEXT_FONT, 11, ""); r.line3:SetWordWrap(true)
+  end
   r.custom = nil
   r:SetHeight(46)
   r:ClearAllPoints(); r:SetPoint("TOPLEFT", 0, -(r.index - 1) * 50); r:SetPoint("TOPRIGHT", 0, -(r.index - 1) * 50)
@@ -4980,7 +5627,7 @@ function UI.RefreshLevelUp()
     L.go:SetLabel("|cfff5cc55Yes — replace the enchant (press again)|r"); L.go:Enable()
     status = "|cfff5cc55The game asks to replace the enchant — press again (button or key) for Yes.|r"
   elseif needPick then
-    L.go:SetLabel("|cff8cbfffChoose a " .. nxt.slot:lower() .. " to practise on|r"); L.go:Enable()
+    L.go:SetLabel("|cff8cbfffChoose your " .. nxt.slot:lower() .. " to practise on|r"); L.go:Enable()
     status = "|cff8cbfffPick the item once — after that it's one press per enchant.|r"
   elseif nxt and not windowOpen then
     L.go:SetLabel("|cff8a8d94Open your Enchanting window|r"); L.go:Disable()
@@ -5125,7 +5772,7 @@ UI.Kit = { C = C, DIFF = DIFF, Paint = Paint, Text = Text, Button = Button, Mone
 function UI.ShowRecipe(line, spellID, qty)
   if Busy("open", function() UI.ShowRecipe(line, spellID, qty) end) then return end
   if not main then BuildMain() end
-  if not main:IsShown() then UI.Toggle() end
+  if not main:IsShown() then UI.Toggle() end -- (beside the crafting window when that's open)
   state.line = line
   local skill = ns.Professions.Skill(line) or 0
   state.row = ns.Engine.Row(line, spellID, skill)
@@ -5136,6 +5783,12 @@ end
 
 function UI.HideAll()
   if Busy("hideAll", UI.HideAll) then return end
+  -- the box at the bottom and the batch across the top don't get in each other's way: it stays, up to date
+  if main and main:IsShown() and UI.bottom and ns.db.strip ~= false then
+    if craft then craft:Hide() end
+    UI.BatchChanged()
+    return
+  end
   if main and main:IsShown() then main:Hide() end
 end
 
@@ -5282,7 +5935,10 @@ function UI.RefreshSuit()
   end
   suit.total:SetText("Total ≈ " .. Money(total) .. ((res.pending or 0) > 0 and ("  |cff9a9da4(loading items…)|r") or ""))
   suit.batch:SetEnabled(made > 0)
-  if (res.pending or 0) > 0 then C_Timer.After(1, UI.RefreshSuit) end
+  if (res.pending or 0) > 0 and not suit.waiting then -- one timer at a time
+    suit.waiting = true
+    C_Timer.After(1, function() suit.waiting = nil; UI.RefreshSuit() end)
+  end
 end
 
 -- a slot's list: every piece that fits, what your characters can make first (best first), then ones to learn
@@ -5519,28 +6175,24 @@ function UI.ToggleSuit()
   if suit:IsShown() then suit:Hide() else suit:Show(); UI.RefreshSuit() end
 end
 
--- the Cooldowns button says how many are ready (green) — at a glance, without opening it
+-- how many cooldowns are ready: on its line in the menu; the Menu button gets a green edge (no number on it: Moe, 2026-12-29)
 function UI.RefreshCooldownButton()
   local b = main and main.cdButton
   if not (b and ns.Cooldowns) then return end
   local ok, n = pcall(ns.Cooldowns.ReadyCount)
   n = ok and n or 0
-  b:SetLabel(n > 0 and ("|cff66d17aCooldowns " .. n .. "|r") or "Cooldowns")
-  b:SetTint(n > 0 and C.good or nil)
+  b:SetLabel(n > 0 and ("|cff66d17aCooldowns · " .. n .. " ready|r") or "Cooldowns")
+  main.menuBtn:SetTint(n > 0 and C.good or nil)
 end
 
--- ---------------------------------------------------------------- skill bar + next milestone
+-- ---------------------------------------------------------------- next milestone
 -- "Leatherworking" from "Artisan Leatherworking": the chip only needs the rank's own word
 local function RankWord(name) return (name or ""):match("^(%S+)") or name or "next rank" end
 
 function UI.RefreshMilestone(prof)
-  local bar, chip = main.skillBar, main.milestone
+  local chip = main.milestone
   chip.offer, chip.rank, chip.line = false, false, false
-  if not (prof and prof.max and prof.max > 0) then bar:Hide(); chip:Hide(); return end
-  local f = math.max(0, math.min(1, (prof.skill or 0) / prof.max))
-  bar.fill:SetWidth(math.max(1, UI.SKILLBAR_W * f))
-  bar.fill:SetColorTexture(unpack(f >= 1 and C.warn or C.accent)) -- yellow: at the cap, train to go on
-  bar:Show()
+  if not (prof and prof.max and prof.max > 0) then chip:Hide(); return end
   chip.line = prof.line
   local okO, offer = pcall(ns.Engine.SpecOffer, prof.line)
   local okR, rank = pcall(ns.Engine.NextRank, prof.line)
@@ -5561,11 +6213,11 @@ function UI.RefreshMilestone(prof)
     chip:Hide(); return
   end
   chip:SetWidth(chip.label:GetStringWidth() + 20)
-  chip:Show()
+  chip:SetShown(not UI.bottom)
 end
 
-function UI.MilestoneTooltip(chip)
-  GameTooltip:SetOwner(chip, "ANCHOR_BOTTOM")
+function UI.MilestoneTooltip(chip, row) -- row: its line in the menu (the bottom box)
+  GameTooltip:SetOwner(row or chip, row and "ANCHOR_RIGHT" or "ANCHOR_BOTTOM")
   if chip.offer then
     local prof = ns.Professions.Name(chip.offer.line)
     GameTooltip:AddLine("Specialization open")
